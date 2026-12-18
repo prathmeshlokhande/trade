@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from backend.app.db.session import get_db
+from backend.app.engines.auto_trader_loop import get_scheduler_status, run_single_auto_cycle
 from backend.app.engines.demo_orchestrator import execute_demo_order, get_demo_dashboard, tick_demo_position
 
 router = APIRouter(prefix="/api/v1/demo", tags=["demo-sandbox"])
@@ -47,3 +48,13 @@ def demo_tick(position_id: int, payload: DemoTickRequest, db: Session = Depends(
     if res.get("action") == "NOT_FOUND":
         raise HTTPException(status_code=404, detail=f"Open DEMO position {position_id} not found.")
     return res
+
+
+@router.get("/auto-status")
+def auto_scheduler_status():
+    return get_scheduler_status()
+
+
+@router.post("/auto-run-once")
+def auto_scheduler_run_once():
+    return run_single_auto_cycle()

@@ -1,5 +1,6 @@
 """FastAPI application entry point for AI ALGO TRADING PRO."""
 
+import asyncio
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from backend.app.core.logging_setup import configure_logging
 from backend.app.db.migrations import run_migrations
 from backend.app.db.seed import seed_database
 from backend.app.db.session import Base, SessionLocal, engine
+from backend.app.engines.auto_trader_loop import start_auto_trader_background_task
 
 
 def init_db() -> None:
@@ -35,7 +37,15 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     configure_logging(settings.log_level)
     init_db()
-    yield
+    task = asyncio.create_task(start_auto_trader_background_task())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 def create_app() -> FastAPI:

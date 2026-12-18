@@ -14,6 +14,10 @@ services:
         value: "false"
       - key: DEFAULT_TRADING_MODE
         value: PAPER
+      - key: AUTO_PAPER_SCHEDULER_ENABLED
+        value: "true"
+      - key: AUTO_PAPER_POLL_SECONDS
+        value: "60"
       - key: INITIAL_CAPITAL_INR
         value: "15000"
       - key: MAX_RISK_PER_TRADE_INR
