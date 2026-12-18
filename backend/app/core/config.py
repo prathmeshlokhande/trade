@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     upstox_sandbox_base_url: str = "https://sandbox.upstox.com"
     upstox_sandbox_access_token: str = ""
     demo_auto_execution_enabled: bool = False
-    auto_paper_scheduler_enabled: bool = False
+    auto_paper_scheduler_enabled: bool = True
     auto_paper_poll_seconds: int = 60
 
     telegram_enabled: bool = False
