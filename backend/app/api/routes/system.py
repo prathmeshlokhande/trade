@@ -18,7 +18,12 @@ router = APIRouter(prefix="/api/v1/system", tags=["system"])
 
 
 def _compute_capital_balance(db: Session) -> float:
-    last_entry = db.query(CapitalLedger).order_by(desc(CapitalLedger.id)).first()
+    last_entry = (
+        db.query(CapitalLedger)
+        .filter(CapitalLedger.mode == "PAPER")
+        .order_by(desc(CapitalLedger.id))
+        .first()
+    )
     if last_entry:
         return round(float(last_entry.balance_after), 2)
     return float(get_settings().initial_capital_inr)

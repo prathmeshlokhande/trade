@@ -14,6 +14,7 @@ import uuid
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
+from backend.app.core.config import get_settings
 from backend.app.core.constants import DEFAULT_SQUAREOFF_IST, IST
 from backend.app.db.models import CapitalLedger, Instrument, Order, Position, Trade
 from backend.app.engines.charges import calculate_option_round_trip_charges
@@ -23,25 +24,28 @@ from backend.app.engines.upstox_sandbox import DEMO_SANDBOX_EVALUATION, SandboxO
 from backend.app.services.audit_service import write_audit, write_notification, write_risk_event
 from backend.app.services.risk_service import get_risk_config
 
-DEMO_STARTING_BALANCE = 25000.0
+
+def _demo_starting_balance() -> float:
+    return float(get_settings().initial_capital_inr)
 
 
 def _ensure_demo_ledger(db: Session) -> float:
     last = db.query(CapitalLedger).filter(CapitalLedger.mode == "DEMO").order_by(desc(CapitalLedger.id)).first()
     if last:
         return round(float(last.balance_after), 2)
+    start_bal = _demo_starting_balance()
     entry = CapitalLedger(
         entry_type="INITIAL",
-        amount=DEMO_STARTING_BALANCE,
-        balance_after=DEMO_STARTING_BALANCE,
+        amount=start_bal,
+        balance_after=start_bal,
         mode="DEMO",
         reference_id="DEMO-INIT-001",
-        description="Isolated Demo / Sandbox starting virtual balance (INR 25,000).",
+        description=f"Isolated Demo / Sandbox starting virtual balance (INR {start_bal:.2f}).",
         verification_status="SANDBOX_EXECUTION",
     )
     db.add(entry)
     db.commit()
-    return DEMO_STARTING_BALANCE
+    return start_bal
 
 
 def _demo_daily_counters(db: Session, now_utc: datetime) -> tuple[int, float]:
@@ -78,8 +82,9 @@ def get_demo_dashboard(db: Session, sandbox_client: UpstoxSandboxClient | None =
         row["net_pnl"] = round(row["net_pnl"] + t.net_pnl, 2)
         row["charges"] = round(row["charges"] + t.total_charges, 2)
 
-    peak = DEMO_STARTING_BALANCE
-    eq = DEMO_STARTING_BALANCE
+    start_bal = _demo_starting_balance()
+    peak = start_bal
+    eq = start_bal
     max_dd = 0.0
     for t in sorted(trades, key=lambda x: x.exit_ts):
         eq += t.net_pnl
@@ -100,7 +105,7 @@ def get_demo_dashboard(db: Session, sandbox_client: UpstoxSandboxClient | None =
             "HISTORICAL_REPLAY",
         ],
         "account": {
-            "starting_balance": DEMO_STARTING_BALANCE,
+            "starting_balance": start_bal,
             "updated_capital": current_balance,
             "available_balance": available,
             "invested_amount": invested,
