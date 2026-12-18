@@ -1,0 +1,365 @@
+import { useEffect, useState } from "react";
+import { api, safeFetchJson } from "../lib/api";
+import type { HealthDetailResponse, LiveReadiness, StrategyItem } from "../types/api";
+import { Badge, EmptyState, Panel } from "../components/ui";
+
+export function SignalsScreen() {
+  const [note, setNote] = useState("");
+  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  useEffect(() => {
+    api.getSignals().then((r) => { setItems(r.items); setNote(r.note); }).catch(() => {});
+  }, []);
+  return (
+    <Panel title="Trading Signals" subtitle={note || "Explainable decision engine outputs"}>
+      {items.length === 0 ? (
+        <EmptyState
+          title="No trading signals generated"
+          description="Signals are never generated using simulated, stale, or incomplete market data. The Quantitative Strategy & Intelligent Decision Engine arrives in Phases 4–5."
+        />
+      ) : (
+        <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
+      )}
+    </Panel>
+  );
+}
+
+export function PositionsScreen() {
+  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  useEffect(() => { api.getPositions().then((r) => setItems(r.items)).catch(() => {}); }, []);
+  return (
+    <Panel title="Active Positions" subtitle="Maximum 1 simultaneous long CE/PE intraday position enforced">
+      {items.length === 0 ? (
+        <EmptyState title="No active positions" description="You have 0 open option positions. Automatic paper trading execution activates in Phase 7." />
+      ) : (
+        <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
+      )}
+    </Panel>
+  );
+}
+
+export function OrdersScreen() {
+  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  useEffect(() => { api.getOrders().then((r) => setItems(r.items)).catch(() => {}); }, []);
+  return (
+    <Panel title="Order Book" subtitle="Idempotent order ledger with partial fill and unknown-status safety tracking">
+      {items.length === 0 ? (
+        <EmptyState title="No orders recorded" description="No simulated or live orders have been submitted. Live execution is strictly disabled." />
+      ) : (
+        <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
+      )}
+    </Panel>
+  );
+}
+
+export function TradesScreen() {
+  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  useEffect(() => { api.getTrades().then((r) => setItems(r.items)).catch(() => {}); }, []);
+  return (
+    <Panel title="Trade History" subtitle="Closed trades tagged by verification status (VERIFIED / SIMULATED / UNVERIFIED)">
+      {items.length === 0 ? (
+        <EmptyState title="No closed trades yet" description="No trades have been executed. Historical trade P&L is never fabricated." />
+      ) : (
+        <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
+      )}
+    </Panel>
+  );
+}
+
+export function StrategiesScreen() {
+  const [items, setItems] = useState<StrategyItem[]>([]);
+  const [msg, setMsg] = useState("");
+
+  const load = () => {
+    api.getStrategies().then((r) => setItems(r.items)).catch(() => {});
+  };
+  useEffect(load, []);
+
+  const onToggle = async (item: StrategyItem) => {
+    try {
+      const res = await api.toggleStrategy(item.code, !item.is_enabled);
+      setMsg(`${item.name}: ${res.is_enabled ? "enabled flag saved" : "disabled"}. ${res.note}`);
+      load();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Failed to toggle strategy.");
+    }
+  };
+
+  return (
+    <Panel title="Strategy Management (20 Independent Modules)" subtitle="Each strategy is isolated for independent validation prior to Ensemble combination (Phase 4)">
+      {msg && <div className="mb-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{msg}</div>}
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-xs">
+          <thead className="border-b border-terminal-border text-terminal-muted">
+            <tr>
+              <th className="py-2 pr-3">#</th>
+              <th className="py-2 pr-3">Strategy</th>
+              <th className="py-2 pr-3">Category</th>
+              <th className="py-2 pr-3">Implementation</th>
+              <th className="py-2 pr-3">Parameters</th>
+              <th className="py-2">Config Flag</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-terminal-border/60">
+            {items.map((s, idx) => (
+              <tr key={s.code}>
+                <td className="py-2 pr-3 text-slate-400">{idx + 1}</td>
+                <td className="py-2 pr-3">
+                  <div className="font-semibold text-slate-100">{s.name}</div>
+                  <div className="text-[10px] text-slate-500">{s.code}</div>
+                </td>
+                <td className="py-2 pr-3"><Badge>{s.category}</Badge></td>
+                <td className="py-2 pr-3">
+                  <Badge variant={s.is_implemented ? "good" : "warn"}>{s.is_implemented ? "READY" : s.status}</Badge>
+                </td>
+                <td className="py-2 pr-3 font-mono text-[10px] text-slate-400">{JSON.stringify(s.parameters)}</td>
+                <td className="py-2">
+                  <button
+                    onClick={() => onToggle(s)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${s.is_enabled ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40" : "bg-slate-800 text-slate-300 border border-slate-700"}`}
+                  >
+                    {s.is_enabled ? "Enabled" : "Disabled"}
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Panel>
+  );
+}
+
+export function BacktestingScreen() {
+  const [note, setNote] = useState("");
+  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  const [leaderboard, setLeaderboard] = useState<Array<Record<string, unknown>>>([]);
+  const [csvText, setCsvText] = useState("timestamp,open,high,low,close,volume\n1700000000,100,105,99,104,500\n1700000300,104,108,103,107,600");
+  const [csvReport, setCsvReport] = useState<Record<string, unknown> | null>(null);
+
+  useEffect(() => {
+    api.getBacktests().then((r) => { setItems(r.items); setNote(r.note); }).catch(() => {});
+    safeFetchJson<{ items?: Array<Record<string, unknown>> }>("/api/v1/m11-m12/leaderboard").then((d) => setLeaderboard(d.items ?? [])).catch(() => {});
+  }, []);
+
+  const validateCsv = async () => {
+    const res = await fetch("/api/v1/m11-m12/import-csv", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ symbol: "NIFTY", timeframe: "5m", csv_content: csvText, source_label: "USER_CSV_UNVERIFIED" }),
+    });
+    setCsvReport(await res.json());
+  };
+
+  return (
+    <div className="space-y-4">
+      <Panel title="Historical Data Import & Validation Wizard" subtitle="Detects missing, duplicate, bad OHLC, lot-size mismatches & gaps before any verified backtest runs">
+        <textarea value={csvText} onChange={(e) => setCsvText(e.target.value)} rows={4} className="w-full rounded-lg border border-terminal-border bg-terminal-surface p-2.5 font-mono text-[11px] text-slate-200" />
+        <div className="mt-2 flex items-center gap-3">
+          <button onClick={validateCsv} className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400">Validate CSV Data</button>
+          {csvReport && (
+            <span className="text-xs text-slate-300">
+              Valid: <b>{String(csvReport.valid_rows)}</b> | Rejected: <b>{String(csvReport.rejected_rows)}</b> | Verified Backtest Ready: <Badge variant={csvReport.ready_for_verified_backtest ? "good" : "warn"}>{csvReport.ready_for_verified_backtest ? "YES" : "NO"}</Badge>
+            </span>
+          )}
+        </div>
+      </Panel>
+      <Panel title="Strategy Validation Leaderboard" subtitle="Zero fabricated profits — all strategies stay UNVALIDATED until verified historical/forward evidence exists">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-terminal-border text-terminal-muted">
+              <tr><th className="py-2 pr-3">Strategy</th><th className="py-2 pr-3">Category</th><th className="py-2 pr-3">Status</th><th className="py-2 pr-3">Verified Trades</th><th className="py-2">Expectancy</th></tr>
+            </thead>
+            <tbody className="divide-y divide-terminal-border/60">
+              {leaderboard.map((s) => (
+                <tr key={String(s.code)}>
+                  <td className="py-1.5 pr-3 font-medium">{String(s.name)}</td>
+                  <td className="py-1.5 pr-3 text-slate-400">{String(s.category)}</td>
+                  <td className="py-1.5 pr-3"><Badge variant="warn">{String(s.validation_status)}</Badge></td>
+                  <td className="py-1.5 pr-3 tabular-nums">{String(s.verified_trades)}</td>
+                  <td className="py-1.5 tabular-nums">{s.expectancy_per_trade === null ? "N/A" : String(s.expectancy_per_trade)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Panel>
+      <Panel title="Backtest Runs" subtitle={note || "Event-driven historical option backtester"}>
+        {items.length === 0 ? (
+          <EmptyState title="No verified backtest runs yet" description="Upload verified historical option premium CSV data to run look-ahead-free backtests." />
+        ) : (
+          <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
+        )}
+      </Panel>
+    </div>
+  );
+}
+
+export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onModeChanged: () => void }) {
+  const [msg, setMsg] = useState("");
+  const [demo, setDemo] = useState<Record<string, unknown> | null>(null);
+
+  const loadDemo = () => {
+    safeFetchJson<Record<string, unknown>>("/api/v1/demo/dashboard").then(setDemo).catch(() => {});
+  };
+  useEffect(loadDemo, []);
+
+  const switchTo = async (target: "PAPER" | "BACKTEST") => {
+    try {
+      const res = await api.requestModeChange(target, "Operator switched mode via Paper Trading screen");
+      setMsg(res.message);
+      onModeChanged();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Failed to switch mode.");
+    }
+  };
+
+  const sb = (demo?.sandbox_status as Record<string, unknown>) ?? {};
+  const acc = (demo?.account as Record<string, unknown>) ?? {};
+  const evalRows = (demo?.provider_evaluation as Array<Record<string, unknown>>) ?? [];
+  const positions = (demo?.active_positions as Array<Record<string, unknown>>) ?? [];
+  const orders = (demo?.orders as Array<Record<string, unknown>>) ?? [];
+
+  return (
+    <div className="space-y-4">
+      <Panel title="Official Sandbox & Demo Trading Account" subtitle="Separate virtual INR 25,000 ledger — Upstox Sandbox (https://sandbox.upstox.com) with production URL hard-blocked">
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+          <Badge variant={demo?.execution_backend === "SANDBOX_EXECUTION" ? "good" : "warn"}>EXEC: {String(demo?.execution_backend ?? "LOADING")}</Badge>
+          <Badge variant="simulated">DATA: {String(demo?.market_data_source ?? "SIMULATED_MARKET_DATA")}</Badge>
+          <Badge variant="paper">SANDBOX: {String(sb.status ?? "CHECKING")}</Badge>
+          <Badge variant="live">REAL MONEY: DISABLED</Badge>
+          <button onClick={() => switchTo("PAPER")} className="ml-auto rounded-md bg-sky-500 px-3 py-1 font-semibold text-slate-950 hover:bg-sky-400">PAPER Mode</button>
+          <button onClick={() => switchTo("BACKTEST")} className="rounded-md border border-terminal-border bg-terminal-surface px-3 py-1 font-semibold text-slate-200 hover:bg-slate-800">BACKTEST Mode</button>
+          <span className="text-[11px] text-terminal-muted">Mode: {mode}</span>
+        </div>
+        {msg && <div className="mb-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{msg}</div>}
+        <div className="grid grid-cols-2 gap-3 text-xs md:grid-cols-4">
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3"><div className="text-terminal-muted">Starting Virtual Balance</div><div className="mt-1 font-semibold">₹{Number(acc.starting_balance ?? 25000).toLocaleString("en-IN")}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3"><div className="text-terminal-muted">Available Balance</div><div className="mt-1 font-semibold text-sky-300">₹{Number(acc.available_balance ?? 25000).toLocaleString("en-IN")}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3"><div className="text-terminal-muted">Invested / Charges</div><div className="mt-1 font-semibold">₹{Number(acc.invested_amount ?? 0).toFixed(2)} / ₹{Number(acc.trading_charges ?? 0).toFixed(2)}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3"><div className="text-terminal-muted">Net P&amp;L / Win Rate</div><div className="mt-1 font-semibold">₹{Number(acc.net_pnl ?? 0).toFixed(2)} / {acc.win_rate_pct === null || acc.win_rate_pct === undefined ? "N/A" : `${acc.win_rate_pct}%`}</div></div>
+        </div>
+      </Panel>
+
+      <Panel title="Official Broker Sandbox Provider Evaluation" subtitle="Free official sandboxes prioritized; no paid subscriptions purchased">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-terminal-border text-terminal-muted">
+              <tr><th className="py-2 pr-3">Broker</th><th className="py-2 pr-3">Official Sandbox?</th><th className="py-2 pr-3">Pricing</th><th className="py-2 pr-3">Supported Features</th><th className="py-2">Limitations</th></tr>
+            </thead>
+            <tbody className="divide-y divide-terminal-border/60">
+              {evalRows.map((r) => (
+                <tr key={String(r.broker)} className={r.selected ? "bg-sky-500/10" : ""}>
+                  <td className="py-2 pr-3 font-semibold">{String(r.broker)} {Boolean(r.selected) && <Badge variant="good">SELECTED</Badge>}</td>
+                  <td className="py-2 pr-3">{r.official_sandbox ? "YES" : "NO"}</td>
+                  <td className="py-2 pr-3">{String(r.pricing)}</td>
+                  <td className="py-2 pr-3 text-slate-300">{String(r.supports)}</td>
+                  <td className="py-2 text-slate-400">{String(r.limitations)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Panel>
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <Panel title={`Active Demo Positions (${positions.length})`}>
+          {positions.length === 0 ? <EmptyState title="No open demo positions" description="Automated demo entries appear here once activated." /> : <pre className="text-[11px]">{JSON.stringify(positions, null, 2)}</pre>}
+        </Panel>
+        <Panel title={`Demo Order History (${orders.length})`}>
+          {orders.length === 0 ? <EmptyState title="No demo orders recorded" description="Sandbox & fallback demo orders are tracked separately from live." /> : <pre className="text-[11px]">{JSON.stringify(orders.slice(0, 10), null, 2)}</pre>}
+        </Panel>
+      </div>
+    </div>
+  );
+}
+
+export function LiveTradingScreen() {
+  const [readiness, setReadiness] = useState<LiveReadiness | null>(null);
+  const [health, setHealth] = useState<HealthDetailResponse | null>(null);
+  const [errorMsg, setErrorMsg] = useState("");
+
+  useEffect(() => {
+    api.getLiveReadiness().then(setReadiness).catch(() => {});
+    api.getHealthDetail().then(setHealth).catch(() => {});
+  }, []);
+
+  const testLock = async () => {
+    setErrorMsg("");
+    try {
+      await api.requestModeChange("LIVE", "Manual lock test");
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "Live mode blocked.");
+      api.getLiveReadiness().then(setReadiness).catch(() => {});
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-rose-500/45 bg-rose-500/10 p-4 text-xs text-rose-200">
+        <div className="text-sm font-bold tracking-wide text-rose-300">LIVE TRADING IS DISABLED &amp; HARD-LOCKED</div>
+        <p className="mt-1">
+          No real broker orders can be placed. All 10 mandatory release gates (including 20+ trading days and 50–100 verified paper trades) are minimum prerequisites and must pass before live execution could ever be unlocked.
+        </p>
+      </div>
+
+      {health && (
+        <Panel title="System Health & Order Recovery Telemetry" subtitle={`DB: ${health.database.dialect} (${health.database.ping_latency_ms} ms) • Event Bus Published: ${health.event_bus.published_count} • Errors: ${health.event_bus.error_count}`}>
+          <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+            <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3">
+              <div className="text-terminal-muted">Platform Health</div>
+              <div className="mt-1 font-bold text-emerald-400">{health.status}</div>
+            </div>
+            <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3">
+              <div className="text-terminal-muted">Release Gates Passed</div>
+              <div className="mt-1 font-bold text-amber-300">{health.release_gates_passed} / {health.release_gates_total}</div>
+            </div>
+            <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3">
+              <div className="text-terminal-muted">Open Recoverable Orders</div>
+              <div className="mt-1 font-bold text-slate-100">{health.order_recovery.open_orders_count}</div>
+            </div>
+            <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3">
+              <div className="text-terminal-muted">UNKNOWN (Reconcile)</div>
+              <div className="mt-1 font-bold text-slate-100">{health.order_recovery.unknown_orders_count}</div>
+            </div>
+          </div>
+        </Panel>
+      )}
+
+      <Panel
+        title="10 Mandatory Live Trading Release Gates"
+        subtitle="Minimum prerequisites — NOT proof of future profitability"
+        right={
+          <button onClick={testLock} className="rounded-md border border-rose-500/50 bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/30">
+            Verify Live Lock (Expected Block)
+          </button>
+        }
+      >
+        {errorMsg && (
+          <div className="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            Server Response (Blocked as Designed): {errorMsg}
+          </div>
+        )}
+        <div className="space-y-2">
+          {(health?.release_gates ?? []).map((g) => (
+            <div key={g.gate} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-terminal-border bg-terminal-surface p-3 text-xs">
+              <div>
+                <div className="font-semibold text-slate-100">Gate {g.gate}: {g.name}</div>
+                <div className="text-[11px] text-terminal-muted">{g.detail}</div>
+              </div>
+              <Badge variant={g.passed ? "good" : g.status === "IN_PROGRESS" || g.status === "PARTIAL" ? "warn" : "bad"}>{g.status}</Badge>
+            </div>
+          ))}
+          {!health && readiness?.gates.map((g) => (
+            <div key={g.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-terminal-border bg-terminal-surface p-3 text-xs">
+              <div>
+                <div className="font-semibold text-slate-100">{g.label}</div>
+                <div className="text-[11px] text-terminal-muted">{g.detail}</div>
+              </div>
+              <Badge variant={g.passed ? "good" : "bad"}>{g.passed ? "PASSED" : "LOCKED"}</Badge>
+            </div>
+          ))}
+        </div>
+      </Panel>
+    </div>
+  );
+}

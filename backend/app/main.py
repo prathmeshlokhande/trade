@@ -1,0 +1,95 @@
+"""FastAPI application entry point for AI ALGO TRADING PRO."""
+
+from contextlib import asynccontextmanager
+import os
+from pathlib import Path
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from backend.app.api.routes import analytics, demo, engines, integrations, m11_m12, market, strategies, system, trading
+from backend.app.api.ws import router as ws_router
+from backend.app.core.config import get_settings
+from backend.app.core.logging_setup import configure_logging
+from backend.app.db.migrations import run_migrations
+from backend.app.db.seed import seed_database
+from backend.app.db.session import Base, SessionLocal, engine
+
+
+def init_db() -> None:
+    # Ensure ORM models are imported before metadata creation.
+    from backend.app.db import models as _models  # noqa: F401
+
+    Base.metadata.create_all(bind=engine)
+    run_migrations(engine)
+    db = SessionLocal()
+    try:
+        seed_database(db)
+    finally:
+        db.close()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    init_db()
+    yield
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title=settings.app_name,
+        version="0.2.0",
+        description="Automated Indian index options trading platform (PAPER TRADING default, LIVE locked OFF).",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(system.router)
+    app.include_router(market.router)
+    app.include_router(trading.router)
+    app.include_router(strategies.router)
+    app.include_router(analytics.router)
+    app.include_router(integrations.router)
+    app.include_router(engines.router)
+    app.include_router(m11_m12.router)
+    app.include_router(demo.router)
+    app.include_router(ws_router)
+
+    dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    serve_spa = os.getenv("SERVE_SPA", "false").lower() == "true" and dist_dir.exists()
+
+    if serve_spa:
+        assets_dir = dist_dir / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/")
+        def spa_root():
+            return FileResponse(str(dist_dir / "index.html"))
+    else:
+        @app.get("/")
+        def root():
+            return {
+                "app": settings.app_name,
+                "version": "0.2.0",
+                "mode": "PAPER",
+                "live_trading_enabled": False,
+                "data_source": "SIMULATED",
+                "docs_url": "/docs",
+            }
+
+    return app
+
+
+app = create_app()

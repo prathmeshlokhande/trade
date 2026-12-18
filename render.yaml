@@ -1,0 +1,33 @@
+# Single-Service Render Free Blueprint (Serves BOTH FastAPI Backend + React Dashboard at ONE URL)
+services:
+  - type: web
+    name: ai-algo-trading-pro
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: SERVE_SPA
+        value: "true"
+      - key: LIVE_TRADING_ENABLED
+        value: "false"
+      - key: DEFAULT_TRADING_MODE
+        value: PAPER
+      - key: INITIAL_CAPITAL_INR
+        value: "15000"
+      - key: MAX_RISK_PER_TRADE_INR
+        value: "250"
+      - key: MAX_DAILY_LOSS_INR
+        value: "500"
+      - key: MAX_TRADES_PER_DAY
+        value: "2"
+      - key: MIN_RISK_REWARD_RATIO
+        value: "2.0"
+      - key: MAX_SIMULTANEOUS_POSITIONS
+        value: "1"
+      - key: DATABASE_URL
+        value: sqlite:///./data/ai_algo_trading.db
+      - key: UPSTOX_SANDBOX_BASE_URL
+        value: https://sandbox.upstox.com
+      # Optional: add UPSTOX_SANDBOX_ACCESS_TOKEN in Render Secrets (never commit!)

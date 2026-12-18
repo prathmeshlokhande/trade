@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+reports/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# Secrets & Environment
+.env
+*.pem
+*.key
+secrets/
+
+# Local Data & Databases
+data/*.db
+data/*.db-wal
+data/*.db-shm
+backups/
+*.log
+
+# OS & Editors
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+DEPLOY_PACKAGE/
