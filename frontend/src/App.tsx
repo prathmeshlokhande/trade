@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Layout } from "./components/Layout";
 import { api, createStreamWebSocket } from "./lib/api";
-import type { OverviewData, ScreenId, WatchQuote } from "./types/api";
+import type { OverviewData, ScreenId, StatusCardsResponse, WatchQuote } from "./types/api";
 import { ChartsScreen, MarketWatchScreen, OptionChainScreen, OverviewScreen } from "./pages/MarketScreens";
 import {
   BacktestingScreen,
@@ -27,10 +27,12 @@ export default function App() {
   const [activeScreen, setActiveScreen] = useState<ScreenId>("overview");
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [quotes, setQuotes] = useState<WatchQuote[]>([]);
+  const [statusCards, setStatusCards] = useState<StatusCardsResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
 
   const refreshOverview = useCallback(() => {
     api.getOverview().then(setOverview).catch(() => {});
+    api.getStatusCards().then(setStatusCards).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -57,7 +59,7 @@ export default function App() {
   const renderScreen = () => {
     switch (activeScreen) {
       case "overview":
-        return <OverviewScreen overview={overview} quotes={quotes} onNavigate={setActiveScreen} />;
+        return <OverviewScreen overview={overview} quotes={quotes} statusCards={statusCards} onNavigate={setActiveScreen} />;
       case "market-watch":
         return <MarketWatchScreen quotes={quotes} />;
       case "charts":
@@ -103,7 +105,7 @@ export default function App() {
       onSelectScreen={setActiveScreen}
       mode={overview?.cards.operating_mode ?? "PAPER"}
       killSwitchActive={overview?.cards.kill_switch_active ?? false}
-      dataSource={overview?.cards.data_freshness.data_source ?? "SIMULATED"}
+      dataSource={statusCards?.overall_status ?? overview?.cards.data_freshness.data_source ?? "DATA UNAVAILABLE"}
       wsConnected={wsConnected}
       marketStatus={overview?.cards.market_status.status ?? "CHECKING"}
     >

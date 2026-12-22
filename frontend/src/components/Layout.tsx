@@ -23,7 +23,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import type { ScreenId } from "../types/api";
-import { Badge } from "./ui";
+import { Badge, DataStatusBadge } from "./ui";
 
 export const NAV_ITEMS: Array<{ id: ScreenId; label: string; group: string; icon: typeof LayoutDashboard }> = [
   { id: "overview", label: "Overview Dashboard", group: "Monitor", icon: LayoutDashboard },
@@ -108,7 +108,7 @@ export function Layout({
           ))}
         </nav>
         <div className="border-t border-terminal-border p-3 text-[11px] text-terminal-muted">
-          Phase 1–2 Active • Live Orders Locked
+          Upstox V3 Read-Only • Live Orders Locked
         </div>
       </aside>
 
@@ -136,7 +136,7 @@ export function Layout({
             >
               {killSwitchActive ? "HALTED — KILL SWITCH ACTIVE" : `${mode} TRADING`}
             </div>
-            <Badge variant="simulated">DATA: {dataSource}</Badge>
+            <DataStatusBadge status={dataSource} />
             <Badge variant="neutral">MARKET: {marketStatus}</Badge>
           </div>
           <div className="flex items-center gap-2 text-xs">

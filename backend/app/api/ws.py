@@ -1,12 +1,16 @@
-"""WebSocket stream delivering live system status & clearly labeled SIMULATED ticks."""
+"""WebSocket stream delivering live system status & strictly verified Upstox V3 market state.
+
+NEVER emits synthetic / simulated index ticks on the production WebSocket stream.
+"""
 
 import asyncio
 from datetime import datetime
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from backend.app.api.routes.market import get_verified_market_status
 from backend.app.core.constants import IST
 from backend.app.db.session import SessionLocal
-from backend.app.services.market_data import generate_simulated_watchlist, get_market_status_ist
+from backend.app.engines.upstox_market_data import feed_manager
 from backend.app.services.risk_service import get_setting
 
 router = APIRouter()
@@ -15,7 +19,6 @@ router = APIRouter()
 @router.websocket("/ws/stream")
 async def websocket_stream(websocket: WebSocket):
     await websocket.accept()
-    seq = 0
     try:
         while True:
             db = SessionLocal()
@@ -25,18 +28,21 @@ async def websocket_stream(websocket: WebSocket):
             finally:
                 db.close()
 
+            wl = feed_manager.get_watchlist()
             envelope = {
                 "type": "market_update",
                 "mode": "HALTED" if kill_active else mode,
                 "kill_switch_active": kill_active,
-                "data_source": "SIMULATED",
-                "is_live_data": False,
+                "data_source": wl["status"],
+                "data_provider": wl["data_provider"],
+                "is_live_data": wl["is_live_data"],
+                "ws_connected": wl["ws_connected"],
+                "ws_state": wl["ws_state"],
                 "timestamp_ist": datetime.now(IST).isoformat(),
-                "market_status": get_market_status_ist(),
-                "payload": generate_simulated_watchlist(tick_seq=seq),
+                "market_status": get_verified_market_status(),
+                "payload": wl["items"],
             }
             await websocket.send_json(envelope)
-            seq += 1
             await asyncio.sleep(3)
     except WebSocketDisconnect:
         return

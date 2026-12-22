@@ -66,9 +66,14 @@ def main() -> None:
             header = page.inner_text("header")
             assert "PAPER TRADING" in header or "HALTED" in header
             assert "LIVE: DISABLED" in header
-            assert "DATA: SIMULATED" in header
+            assert any(lbl in header for lbl in ("DATA UNAVAILABLE", "DISCONNECTED", "VERIFIED LIVE", "DELAYED", "STALE"))
+            assert "DATA: SIMULATED" not in header
             body_overview = page.inner_text("main")
             assert "25,000" in body_overview
+            for fake_px in ("24150.00", "51850.00", "79600.00"):
+                assert fake_px not in body_overview, f"Fake hardcoded price leaked onto Overview: {fake_px}"
+            for card_label in ("NIFTY 50", "BANK NIFTY", "SENSEX", "INDIA VIX", "UPSTOX V3 WS HEALTH", "ACTUAL OPTION PREMIUM", "BID / ASK SPREAD", "PCR (SAME EXPIRY)"):
+                assert card_label in body_overview.upper(), f"Missing dashboard card: {card_label}"
             page.screenshot(path="reports/e2e_screenshots/01_overview.png", full_page=True)
 
             for label in ALL_NAV_LABELS:
@@ -77,8 +82,10 @@ def main() -> None:
                 page.wait_for_timeout(180)
                 text = page.inner_text("main")
                 assert len(text.strip()) > 10, f"Empty screen: {label}"
+                if label == "Option Chain":
+                    assert "NO VERIFIED OPTION DATA" in text.upper()
                 results.append({"screen": label, "passed": True})
-                if label in ("Option Chain", "Backtesting", "Live Trading", "Risk Management", "Broker Configuration"):
+                if label in ("Live Market Watch", "Candlestick Charts", "Option Chain", "Backtesting", "Live Trading", "Risk Management", "Broker Configuration"):
                     safe_name = label.lower().replace(" ", "_")
                     page.screenshot(path=f"reports/e2e_screenshots/{safe_name}.png", full_page=True)
 

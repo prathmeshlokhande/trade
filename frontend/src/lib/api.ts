@@ -1,20 +1,14 @@
-import { getStandaloneResponse } from "./standaloneFallback";
-
 const API_BASE = "";
 
 export async function safeFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  try {
-    const res = await fetch(`${API_BASE}${path}`, {
-      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-      ...init,
-    });
-    const contentType = res.headers.get("content-type") || "";
-    if (!res.ok || !contentType.includes("application/json")) {
-      // Static hosts like Netlify Drop return HTML 404/index.html for /api/* paths.
-      if (!init?.method || init.method === "GET") {
-        return getStandaloneResponse(path) as T;
-      }
-      let message = `HTTP ${res.status}`;
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    ...init,
+  });
+  const contentType = res.headers.get("content-type") || "";
+  if (!res.ok || !contentType.includes("application/json")) {
+    let message = `HTTP ${res.status} (${path})`;
+    if (contentType.includes("application/json")) {
       try {
         const data = await res.json();
         if (typeof data.detail === "string") message = data.detail;
@@ -22,15 +16,10 @@ export async function safeFetchJson<T>(path: string, init?: RequestInit): Promis
       } catch {
         // ignore JSON parse errors
       }
-      throw new Error(message);
     }
-    return res.json() as Promise<T>;
-  } catch (err) {
-    if (!init?.method || init.method === "GET") {
-      return getStandaloneResponse(path) as T;
-    }
-    throw err;
+    throw new Error(message);
   }
+  return res.json() as Promise<T>;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -43,32 +32,45 @@ export const api = {
     request<{
       market_status: import("../types/api").MarketStatus;
       data_source: string;
+      status: string;
+      data_provider: string;
       is_live_data: boolean;
+      ws_connected: boolean;
+      ws_state: string;
+      token_configured: boolean;
       items: import("../types/api").WatchQuote[];
     }>("/api/v1/market/watch"),
+  getStatusCards: () => request<import("../types/api").StatusCardsResponse>("/api/v1/market/status-cards"),
   getInstruments: () =>
     request<{
       items: Array<{
         id: number;
         symbol: string;
+        instrument_key?: string | null;
         display_name: string;
         exchange: string;
         lot_size: number;
         tick_size: number;
         strike_step: number;
         lot_size_verified: boolean;
+        verified_from_master?: boolean;
       }>;
+      instrument_master_loaded?: boolean;
+      instrument_master_count?: number;
       note: string;
     }>("/api/v1/market/instruments"),
   getCandles: (symbol: string, timeframe: string) =>
     request<{
       symbol: string;
       timeframe: string;
+      status: string;
       data_source: string;
+      data_provider: string;
       is_live_data: boolean;
       disclaimer: string;
       candles: import("../types/api").CandlePoint[];
-      overlays?: import("../types/api").CandleOverlays;
+      overlays?: import("../types/api").CandleOverlays | null;
+      indicators?: Record<string, number | string | null> | null;
     }>(`/api/v1/market/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&limit=90`),
   getHealthDetail: () => request<import("../types/api").HealthDetailResponse>("/api/v1/engines/health-detail"),
   calculateRiskPreview: (payload: {

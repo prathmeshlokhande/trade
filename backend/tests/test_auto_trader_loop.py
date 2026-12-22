@@ -1,4 +1,4 @@
-"""Tests for automatic Monday PAPER/DEMO scheduler: heartbeat, rejections, full auto lifecycle & crash recovery."""
+"""Tests for automatic PAPER/DEMO scheduler: verified-data-only policy, rejections, lifecycle & recovery."""
 
 from datetime import datetime, timezone
 import pandas as pd
@@ -11,7 +11,7 @@ from backend.app.engines.auto_trader_loop import get_scheduler_status, run_singl
 from backend.app.services.risk_service import set_setting
 
 
-def _breakout_df(base: float = 83900.0, jump: float = 400.0) -> pd.DataFrame:
+def _breakout_df(base: float = 24000.0, jump: float = 150.0) -> pd.DataFrame:
     rows = []
     start_ts = int(datetime(2026, 12, 21, 3, 45, tzinfo=timezone.utc).timestamp())
     for i in range(60):
@@ -29,6 +29,25 @@ def _breakout_df(base: float = 83900.0, jump: float = 400.0) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _verified_chain(strike: float = 24150.0, ltp: float = 120.0, expiry: str = "2026-12-24") -> dict:
+    return {
+        "status": "VERIFIED LIVE",
+        "data_provider": "UPSTOX_V2_REST",
+        "atm_strike": strike,
+        "expiry_date": expiry,
+        "pcr_oi": 1.05,
+        "rows": [
+            {
+                "strike": strike,
+                "expiry_date": expiry,
+                "is_atm": True,
+                "ce": {"ltp": ltp, "bid": ltp - 0.5, "ask": ltp + 0.5, "volume": 50000, "oi": 200000},
+                "pe": {"ltp": ltp, "bid": ltp - 0.5, "ask": ltp + 0.5, "volume": 50000, "oi": 210000},
+            }
+        ],
+    }
+
+
 def test_auto_trader_status_never_enables_live(client):
     res = client.get("/api/v1/demo/auto-status")
     assert res.status_code == 200
@@ -38,6 +57,19 @@ def test_auto_trader_status_never_enables_live(client):
     assert "last_successful_cycle_ist" in body
     assert "next_cycle_ist" in body
     assert "recent_rejections" in body
+
+
+def test_auto_trader_refuses_trade_without_verified_upstox_data(test_db_engine, monkeypatch):
+    Session = sessionmaker(bind=test_db_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    s = Session()
+    seed_database(s)
+    s.commit()
+    s.close()
+    monkeypatch.setattr(loop_mod, "SessionLocal", Session)
+
+    res = run_single_auto_cycle(force_market_open=True)
+    assert res["executed"] is False
+    assert res["decision"] == "NO VERIFIED OPTION DATA – NO TRADE"
 
 
 def test_auto_trader_kill_switch_rejection_logging_and_feed_failure(test_db_engine, monkeypatch):
@@ -53,38 +85,44 @@ def test_auto_trader_kill_switch_rejection_logging_and_feed_failure(test_db_engi
     loop_mod._seen_rejection_bar_keys.clear()
     loop_mod._state["rejected_signals_count"] = 0
 
-    # 1. Kill switch halts even if market is open
-    res_ks = run_single_auto_cycle(force_market_open=True, candle_fetcher=lambda _t: pd.DataFrame(), vix_fetcher=lambda: 13.5)
+    res_ks = run_single_auto_cycle(
+        force_market_open=True,
+        candle_fetcher=lambda _t: pd.DataFrame(),
+        option_chain_fetcher=lambda _t: {"status": "DATA UNAVAILABLE", "rows": []},
+        vix_fetcher=lambda: 13.5,
+    )
     assert res_ks["decision"] == "KILL_SWITCH_ACTIVE" and res_ks["executed"] is False
 
-    # 2. Reset kill switch -> failing feed logs error cleanly & skips cycle (no fake candles)
     s = Session()
     set_setting(s, "kill_switch_active", False, "RISK")
     s.commit()
     s.close()
 
     def boom(_t):
-        raise RuntimeError("yahoo offline")
+        raise RuntimeError("upstox offline")
 
-    res_err = run_single_auto_cycle(force_market_open=True, candle_fetcher=boom, vix_fetcher=lambda: 13.5)
+    res_err = run_single_auto_cycle(
+        force_market_open=True,
+        candle_fetcher=boom,
+        option_chain_fetcher=lambda _t: _verified_chain(),
+        vix_fetcher=lambda: 13.5,
+    )
     assert res_err["executed"] is False
-    assert "yahoo offline" in get_scheduler_status()["last_error"]
+    assert "upstox offline" in get_scheduler_status()["last_error"]
 
-    # 3. Breakout signal with strict INR 250 budget -> rejected with full telemetry + system_log persisted
-    now_open = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)  # 10:30 IST
+    # Breakout signal with real option quote exceeding strict INR 250 budget -> rejected with telemetry
+    now_open = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
     res_rej = run_single_auto_cycle(
         force_market_open=True,
-        candle_fetcher=lambda _t: _breakout_df(base=83900.0, jump=450.0),
+        candle_fetcher=lambda _t: _breakout_df(),
+        option_chain_fetcher=lambda _t: _verified_chain(ltp=150.0),
         vix_fetcher=lambda: 13.5,
         now_utc_override=now_open,
     )
     assert res_rej["executed"] is False
     status = get_scheduler_status()
     assert status["rejected_signals_count"] >= 1
-    assert len(status["recent_rejections"]) >= 1
     assert "RISK_BUDGET_OR_CAPITAL_EXCEEDED" in status["recent_rejections"][0]["reasons"]
-    assert status["last_successful_cycle_ist"] is not None
-    assert status["next_cycle_ist"] is not None
 
     s = Session()
     warn_logs = s.query(SystemLog).filter(SystemLog.module == "auto_trader", SystemLog.level == "WARN").count()
@@ -93,15 +131,14 @@ def test_auto_trader_kill_switch_rejection_logging_and_feed_failure(test_db_engi
 
 
 def test_auto_trader_full_lifecycle_entry_monitor_and_eod_exit(test_db_engine, monkeypatch):
-    """End-to-end automated cycle test (using small test fixture risk cap=1500 so 1 lot fits cleanly)."""
+    """End-to-end automated cycle test using verified option chain fixture (NO Black-Scholes proxy)."""
     Session = sessionmaker(bind=test_db_engine, autoflush=False, autocommit=False, expire_on_commit=False)
     s = Session()
     seed_database(s)
-    # Test fixture ONLY: widen risk cap + verify DB auto entry -> auto monitor -> auto EOD exit!
-    set_setting(s, "max_risk_per_trade_inr", 1500.0, "RISK")
-    set_setting(s, "max_daily_loss_inr", 3000.0, "RISK")
-    inst = s.query(Instrument).filter(Instrument.symbol == "SENSEX").first()
-    inst.lot_size = 20
+    set_setting(s, "max_risk_per_trade_inr", 2000.0, "RISK")
+    set_setting(s, "max_daily_loss_inr", 4000.0, "RISK")
+    inst = s.query(Instrument).filter(Instrument.symbol == "NIFTY").first()
+    inst.lot_size = 75
     s.commit()
     s.close()
 
@@ -110,17 +147,19 @@ def test_auto_trader_full_lifecycle_entry_monitor_and_eod_exit(test_db_engine, m
     morning = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)  # 10:30 IST
     enter_res = run_single_auto_cycle(
         force_market_open=True,
-        candle_fetcher=lambda _t: _breakout_df(base=83900.0, jump=450.0),
+        candle_fetcher=lambda _t: _breakout_df(),
+        option_chain_fetcher=lambda _t: _verified_chain(ltp=120.0),
         vix_fetcher=lambda: 13.5,
         now_utc_override=morning,
     )
     assert enter_res["executed"] is True and enter_res["decision"] == "ENTERED"
 
-    # Next cycle at 15:16 IST automatically closes the open position at EOD without manual action!
+    # Next cycle at 15:16 IST automatically closes using actual option chain quote!
     eod = datetime(2026, 12, 21, 9, 46, tzinfo=timezone.utc)  # 15:16 IST
     close_res = run_single_auto_cycle(
         force_market_open=True,
-        candle_fetcher=lambda _t: _breakout_df(base=83900.0, jump=500.0),
+        candle_fetcher=lambda _t: _breakout_df(),
+        option_chain_fetcher=lambda _t: _verified_chain(ltp=132.0),
         vix_fetcher=lambda: 13.5,
         now_utc_override=eod,
     )

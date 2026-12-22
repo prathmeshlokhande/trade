@@ -72,9 +72,13 @@ export interface OverviewData {
     broker_connection_status: string;
     data_freshness: {
       data_source: string;
+      data_provider?: string;
       is_live_data: boolean;
       label: string;
-      staleness_seconds: number;
+      staleness_seconds: number | null;
+      ws_connected?: boolean;
+      ws_state?: string;
+      token_configured?: boolean;
     };
     operating_mode: string;
     kill_switch_active: boolean;
@@ -91,18 +95,62 @@ export interface OverviewData {
 
 export interface WatchQuote {
   symbol: string;
+  display_name?: string;
+  instrument_key?: string | null;
   exchange: string;
-  ltp: number;
-  change: number;
-  change_pct: number;
-  bid: number;
-  ask: number;
-  india_vix_ref: number;
+  data_provider: string;
   data_source: string;
+  status: string;
   is_live_data: boolean;
-  freshness_seconds: number;
-  timestamp_ist: string;
-  disclaimer: string;
+  reason?: string;
+  ltp: number | null;
+  prev_close?: number | null;
+  change: number | null;
+  change_pct: number | null;
+  bid: number | null;
+  ask: number | null;
+  spread?: number | null;
+  volume?: number | null;
+  oi?: number | null;
+  exchange_timestamp: string | null;
+  provider_timestamp?: string | null;
+  server_received_timestamp?: string | null;
+  data_age_seconds: number | null;
+  timestamp_ist: string | null;
+  disclaimer?: string;
+}
+
+export interface StatusCardsResponse {
+  market_status: MarketStatus;
+  nifty: WatchQuote | null;
+  banknifty: WatchQuote | null;
+  sensex: WatchQuote | null;
+  india_vix: WatchQuote | null;
+  option_snapshot: {
+    symbol: string;
+    status: string;
+    expiry_date: string | null;
+    atm_strike: number | null;
+    actual_option_premium: number | null;
+    bid: number | null;
+    ask: number | null;
+    spread: number | null;
+    open_interest: number | null;
+    pcr_oi: number | null;
+    pcr_consistent_expiry: boolean;
+    message: string | null;
+  };
+  last_exchange_update_ist: string | null;
+  websocket_health: {
+    connected: boolean;
+    state: string;
+    reconnect_attempts: number;
+    duplicate_ticks_rejected: number;
+    last_error: string | null;
+    token_configured: boolean;
+  };
+  overall_status: string;
+  is_live_data: boolean;
 }
 
 export interface CandlePoint {
@@ -115,21 +163,24 @@ export interface CandlePoint {
 }
 
 export interface OptionLeg {
-  ltp: number;
-  bid: number;
-  ask: number;
-  volume: number;
-  oi: number;
-  change_in_oi: number;
-  iv: number;
-  delta: number;
-  gamma: number;
-  theta: number;
-  vega: number;
+  instrument_key?: string | null;
+  ltp: number | null;
+  bid: number | null;
+  ask: number | null;
+  spread?: number | null;
+  volume: number | null;
+  oi: number | null;
+  change_in_oi: number | null;
+  iv: number | null;
+  delta: number | null;
+  gamma: number | null;
+  theta: number | null;
+  vega: number | null;
 }
 
 export interface OptionChainRow {
   strike: number;
+  expiry_date?: string | null;
   is_atm: boolean;
   ce: OptionLeg;
   pe: OptionLeg;
@@ -149,27 +200,34 @@ export interface CandleOverlays {
 }
 
 export interface OptionChainAnalytics {
-  pcr_oi: number;
-  pcr_volume: number;
+  pcr_oi: number | null;
+  pcr_volume: number | null;
   max_pain: number | null;
   call_oi_wall: number | null;
   put_oi_wall: number | null;
-  total_ce_oi: number;
-  total_pe_oi: number;
+  total_ce_oi: number | null;
+  total_pe_oi: number | null;
+  expiry_date?: string;
+  consistent_expiry?: boolean;
 }
 
 export interface OptionChainResponse {
   symbol: string;
-  spot_price: number;
-  atm_strike: number;
-  expiry_date: string;
-  pcr_oi: number;
+  instrument_key?: string;
+  spot_price: number | null;
+  atm_strike: number | null;
+  expiry_date: string | null;
+  pcr_oi: number | null;
+  pcr_consistent_expiry?: boolean;
+  data_provider?: string;
   data_source: string;
+  status: string;
   is_live_data: boolean;
-  timestamp_ist: string;
+  exchange_timestamp?: string | null;
+  timestamp_ist: string | null;
   disclaimer: string;
   rows: OptionChainRow[];
-  analytics?: OptionChainAnalytics;
+  analytics?: OptionChainAnalytics | null;
 }
 
 export interface ReleaseGateItem {

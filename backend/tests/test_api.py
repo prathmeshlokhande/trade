@@ -7,7 +7,7 @@ def test_health_defaults_to_paper_and_live_disabled(client):
     data = res.json()
     assert data["mode"] == "PAPER"
     assert data["live_trading_enabled"] is False
-    assert data["data_source"] == "SIMULATED"
+    assert data["data_source"] in ("DATA UNAVAILABLE", "DISCONNECTED", "DELAYED", "STALE", "VERIFIED LIVE")
     assert data["is_live_data"] is False
 
 
@@ -40,21 +40,25 @@ def test_protected_settings_cannot_be_overwritten(client):
     assert res.status_code == 403
 
 
-def test_market_endpoints_strictly_labeled_simulated(client):
+def test_market_endpoints_never_serve_fake_simulated_prices(client):
     watch = client.get("/api/v1/market/watch").json()
-    assert watch["data_source"] == "SIMULATED"
+    assert watch["status"] in ("DATA UNAVAILABLE", "DISCONNECTED")
     assert watch["is_live_data"] is False
-    assert len(watch["items"]) == 3
+    assert len(watch["items"]) == 4
+    for item in watch["items"]:
+        assert item["ltp"] is None
+        assert item["status"] in ("DATA UNAVAILABLE", "DISCONNECTED")
 
     candles = client.get("/api/v1/market/candles?symbol=NIFTY&timeframe=5m&limit=40").json()
-    assert candles["data_source"] == "SIMULATED"
+    assert candles["status"] in ("DATA UNAVAILABLE", "DISCONNECTED")
     assert candles["is_live_data"] is False
-    assert len(candles["candles"]) == 40
+    assert candles["candles"] == []
 
     chain = client.get("/api/v1/market/option-chain?symbol=NIFTY").json()
-    assert chain["data_source"] == "SIMULATED"
+    assert chain["status"] in ("DATA UNAVAILABLE", "DISCONNECTED")
     assert chain["is_live_data"] is False
-    assert len(chain["rows"]) == 13
+    assert chain["rows"] == []
+    assert "NO VERIFIED OPTION DATA" in chain["disclaimer"]
 
 
 def test_broker_endpoint_never_exposes_secrets(client):

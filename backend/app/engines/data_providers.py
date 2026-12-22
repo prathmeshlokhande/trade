@@ -189,8 +189,51 @@ class AngelOneAdapter(_BrokerStubAdapter):
     metadata = PROVIDER_CATALOG["ANGEL_ONE"]
 
 
-class UpstoxAdapter(_BrokerStubAdapter):
+class UpstoxAdapter(BaseMarketDataAdapter):
+    """Official Upstox read-only Analytics Token adapter (V2 quotes/option-chain, V3 candles/WS)."""
+
     metadata = PROVIDER_CATALOG["UPSTOX"]
+
+    def is_configured(self) -> bool:
+        s = get_settings()
+        return bool(s.upstox_analytics_token.strip() or (s.upstox_api_key and s.upstox_api_secret))
+
+    def health(self) -> dict[str, Any]:
+        from backend.app.engines.upstox_market_data import feed_manager
+
+        s = get_settings()
+        has_analytics = bool(s.upstox_analytics_token.strip())
+        return {
+            **self.metadata.__dict__,
+            "configured": self.is_configured(),
+            "analytics_token_configured": has_analytics,
+            "connection_status": feed_manager.ws_state if has_analytics else "CREDENTIALS_REQUIRED",
+            "is_live_data": feed_manager.get_watchlist()["is_live_data"],
+            "latency_ms": self.last_latency_ms,
+            "reconnect_attempts": feed_manager.reconnect_attempts,
+            "note": (
+                "Official Upstox Analytics Token configured (read-only GET/WSS V3; live order execution locked OFF)."
+                if has_analytics
+                else "Set UPSTOX_ANALYTICS_TOKEN in .env / Render env for verified real-time V3 WebSocket & option chain. Refusing silent SIMULATED fallback."
+            ),
+        }
+
+    def fetch_historical_candles(self, symbol: str, timeframe: str, limit: int = 100) -> list[dict[str, Any]]:
+        from backend.app.engines.upstox_market_data import INDEX_INSTRUMENT_KEYS, UpstoxReadOnlyClient
+
+        if not self.rate_limiter.allow():
+            raise DataProviderUnavailableError("Rate limit exceeded for UPSTOX.")
+        client = UpstoxReadOnlyClient()
+        if not client.is_configured():
+            raise DataProviderUnavailableError(
+                f"UPSTOX_ANALYTICS_TOKEN is missing. Refusing to return SIMULATED candles for {symbol} ({timeframe})."
+            )
+        meta = INDEX_INSTRUMENT_KEYS.get(symbol.upper())
+        if not meta:
+            raise DataProviderUnavailableError(f"Unsupported Upstox index symbol: {symbol}")
+        tf_map = {"1m": ("minutes", 1), "3m": ("minutes", 3), "5m": ("minutes", 5), "15m": ("minutes", 15), "30m": ("minutes", 30), "1h": ("hours", 1)}
+        unit, interval = tf_map.get(timeframe, ("minutes", 5))
+        return client.fetch_intraday_candles(meta["instrument_key"], unit, interval)[-limit:]
 
 
 class GrowwAdapter(_BrokerStubAdapter):

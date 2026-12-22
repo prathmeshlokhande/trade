@@ -261,7 +261,12 @@ def test_engine_api_endpoints(client):
     assert body["release_gates_passed"] == 0
 
     candles = client.get("/api/v1/market/candles?symbol=NIFTY&timeframe=5m&limit=60").json()
-    assert "overlays" in candles and len(candles["overlays"]["ema9"]) > 0
+    assert candles["status"] in ("DATA UNAVAILABLE", "DISCONNECTED")
+    assert candles["candles"] == []
+    assert candles["overlays"] is None
 
     chain = client.get("/api/v1/market/option-chain?symbol=NIFTY").json()
-    assert "analytics" in chain and chain["analytics"]["max_pain"] is not None
+    assert chain["status"] in ("DATA UNAVAILABLE", "DISCONNECTED")
+    assert chain["rows"] == []
+    assert chain["analytics"] is None
+    assert "NO VERIFIED OPTION DATA" in chain["disclaimer"]

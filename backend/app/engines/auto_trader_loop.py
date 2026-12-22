@@ -1,13 +1,10 @@
 """Automatic background PAPER/DEMO scheduler (runs Mon-Fri 09:15-15:30 IST).
 
-Includes:
-- Automatic crash recovery & watchdog loop (never dies on transient error).
-- Heartbeat timestamps: started_at_ist, last_heartbeat_ist, last_successful_cycle_ist, next_cycle_ist.
-- Structured persistent execution logs written to `system_logs` (with per-bar dedup).
-- Detailed `recent_rejections[]` ring buffer exposed to the dashboard via `/api/v1/demo/auto-status`.
-- Real free delayed Yahoo Finance index feed (`^NSEI`, `^NSEBANK`, `^BSESN`, `^INDIAVIX`) with
-  freshness measurement and strict no-fake-candle failure handling.
-- HARD SAFETY: `LIVE_TRADING_ENABLED=false` enforced; risk limits are NEVER weakened silently.
+STRICT REAL-DATA POLICY:
+- Uses official read-only Upstox APIs (Analytics Token: V3 candles + V2 option chain + V3 WS).
+- ZERO Black-Scholes proxy pricing in production trading signals or demo/paper entries.
+- When real verified option data is unavailable, records `NO VERIFIED OPTION DATA – NO TRADE`.
+- Hard safety lock: `LIVE_TRADING_ENABLED=false`. Real-money execution is impossible.
 """
 
 import asyncio
@@ -15,16 +12,14 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any
-from urllib.parse import quote
-import httpx
+
 import pandas as pd
 
 from backend.app.core.config import get_settings
 from backend.app.db.models import Instrument, Position, Strategy
 from backend.app.db.session import SessionLocal
 from backend.app.engines.demo_orchestrator import execute_demo_order, tick_demo_position
-from backend.app.engines.market_calendar import KOLKATA_TZ, is_market_open_ist, next_reference_expiry
-from backend.app.engines.options_analytics import black_scholes_greeks
+from backend.app.engines.market_calendar import KOLKATA_TZ, is_market_open_ist, validate_expiry_date
 from backend.app.engines.paper_research import (
     DEFAULT_EXIT_METHOD,
     MODE_NAME as RESEARCH_MODE_NAME,
@@ -32,18 +27,26 @@ from backend.app.engines.paper_research import (
     tick_research_position,
 )
 from backend.app.engines.strategies import ALL_STRATEGIES
+from backend.app.engines.upstox_market_data import (
+    INDEX_INSTRUMENT_KEYS,
+    UpstoxReadOnlyClient,
+    feed_manager,
+    parse_upstox_option_chain_response,
+)
 from backend.app.services.audit_service import write_system_log
 from backend.app.services.risk_service import get_risk_config
 
 logger = logging.getLogger("auto_trader_loop")
 
-TICKER_MAP = {
-    "NIFTY": "^NSEI",
-    "BANKNIFTY": "^NSEBANK",
-    "SENSEX": "^BSESN",
-}
-STRIKE_STEP_MAP = {"NIFTY": 50, "BANKNIFTY": 100, "SENSEX": 100}
-DEFAULT_RESEARCH_CODES = ("ORB", "SR_BREAKOUT", "VOL_EXPANSION", "TREND_FOLLOWING", "MOMENTUM", "SUPERTREND", "MACD")
+DEFAULT_RESEARCH_CODES = (
+    "ORB",
+    "SR_BREAKOUT",
+    "VOL_EXPANSION",
+    "TREND_FOLLOWING",
+    "MOMENTUM",
+    "SUPERTREND",
+    "MACD",
+)
 
 _recent_rejections: deque[dict[str, Any]] = deque(maxlen=40)
 _seen_rejection_bar_keys: set[tuple[str, str, int]] = set()
@@ -63,62 +66,66 @@ _state: dict[str, Any] = {
     "next_cycle_ist": None,
     "last_decision": "IDLE",
     "last_error": "",
-    "last_data_status": "PENDING",
+    "last_data_status": "DATA UNAVAILABLE",
     "last_bar_age_seconds": None,
     "rejected_signals_count": 0,
-    "data_feed_label": "PUBLIC_YAHOO_INDEX + BS_SIMULATED_OPTION_PROXY",
+    "data_feed_label": "UPSTOX_READ_ONLY (NO PROXY FALLBACK)",
     "live_trading_enabled": False,
 }
 
 
 def get_scheduler_status() -> dict[str, Any]:
+    wl = feed_manager.get_watchlist()
     return {
         **_state,
         "paper_research_active": True,
         "paper_research_mode": RESEARCH_MODE_NAME,
+        "data_status": wl["status"],
+        "data_provider": wl["data_provider"],
+        "ws_connected": wl["ws_connected"],
+        "ws_state": wl["ws_state"],
+        "token_configured": wl["token_configured"],
         "recent_rejections": list(_recent_rejections),
         "market_open_ist": is_market_open_ist(),
         "timezone": "Asia/Kolkata",
         "poll_interval_seconds": get_settings().auto_paper_poll_seconds,
-        "disclaimer": "PAPER/DEMO + UNRESTRICTED PAPER_RESEARCH scheduler only. Real-money LIVE execution is hard-locked OFF.",
+        "disclaimer": (
+            "NO VERIFIED OPTION DATA – NO TRADE unless authenticated Upstox feed is connected. "
+            "Real-money LIVE execution is hard-locked OFF."
+        ),
     }
 
 
-def _fetch_public_5m_candles(ticker: str) -> pd.DataFrame:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(ticker)}?range=5d&interval=5m"
-    resp = httpx.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15.0)
-    resp.raise_for_status()
-    res = resp.json()["chart"]["result"][0]
-    ts_list = res.get("timestamp") or []
-    q = res["indicators"]["quote"][0]
-    rows = []
-    for i, ts in enumerate(ts_list):
-        o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
-        if None in (o, h, l, c) or o <= 0 or h < l or c <= 0:
-            continue
-        rows.append(
-            {
-                "timestamp": int(ts),
-                "open": float(o),
-                "high": float(h),
-                "low": float(l),
-                "close": float(c),
-                "volume": int(q["volume"][i] or 0),
-            }
-        )
-    if not rows:
+def _fetch_upstox_5m_candles(symbol: str) -> pd.DataFrame:
+    meta = INDEX_INSTRUMENT_KEYS.get(symbol.upper())
+    if not meta:
         return pd.DataFrame()
-    return pd.DataFrame(rows).drop_duplicates(subset=["timestamp"]).sort_values("timestamp").tail(100).reset_index(drop=True)
+    client = UpstoxReadOnlyClient()
+    if not client.is_configured():
+        return pd.DataFrame()
+    bars = client.fetch_intraday_candles(meta["instrument_key"], unit="minutes", interval=5)
+    if not bars:
+        return pd.DataFrame()
+    return pd.DataFrame(bars).drop_duplicates(subset=["time"]).sort_values("time").rename(columns={"time": "timestamp"}).tail(100).reset_index(drop=True)
 
 
-def _fetch_public_vix() -> float:
-    try:
-        df = _fetch_public_5m_candles("^INDIAVIX")
-        if not df.empty:
-            return max(8.0, min(60.0, float(df["close"].iloc[-1])))
-    except Exception:
-        pass
-    return 13.5
+def _fetch_upstox_option_chain(symbol: str) -> dict[str, Any]:
+    meta = INDEX_INSTRUMENT_KEYS.get(symbol.upper())
+    client = UpstoxReadOnlyClient()
+    if not meta or not client.is_configured():
+        return {"status": "DATA UNAVAILABLE", "rows": []}
+    raw = client.fetch_option_chain(meta["instrument_key"], expiry_date="current_week")
+    parsed = parse_upstox_option_chain_response(symbol.upper(), raw)
+    if parsed.get("rows"):
+        feed_manager.option_chain_cache[symbol.upper()] = parsed
+    return parsed
+
+
+def _fetch_upstox_vix() -> float | None:
+    rec = feed_manager.ticks.get("INDIAVIX")
+    if rec and rec.get("ltp") and rec["ltp"] > 0:
+        return float(rec["ltp"])
+    return None
 
 
 def _record_rejection(
@@ -148,7 +155,6 @@ def _record_rejection(
     }
     _recent_rejections.appendleft(entry)
 
-    # Deduplicate DB system_logs per (symbol, strategy, 5m bar) to keep logs readable.
     key = (symbol, strategy_code, bar_ts)
     if key not in _seen_rejection_bar_keys:
         if len(_seen_rejection_bar_keys) > 2000:
@@ -164,8 +170,49 @@ def _record_rejection(
         db.commit()
 
 
-def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, vix_fetcher=None, now_utc_override: datetime | None = None) -> dict[str, Any]:
-    """Execute one resilient, risk-checked automatic PAPER/DEMO cycle."""
+def _find_verified_atm_leg(chain: dict[str, Any], option_type: str) -> dict[str, Any] | None:
+    rows = chain.get("rows") or []
+    if not rows:
+        return None
+    atm_row = next((r for r in rows if r.get("is_atm")), None)
+    if not atm_row:
+        return None
+    leg = atm_row.get("ce" if option_type == "CE" else "pe") or {}
+    ltp = leg.get("ltp")
+    bid = leg.get("bid")
+    ask = leg.get("ask")
+    oi = leg.get("oi")
+    if ltp is None or ltp <= 0 or bid is None or bid <= 0 or ask is None or ask < bid or oi is None:
+        return None
+    return {
+        "strike": float(atm_row["strike"]),
+        "expiry_date": atm_row.get("expiry_date") or chain.get("expiry_date"),
+        "ltp": float(ltp),
+        "bid": float(bid),
+        "ask": float(ask),
+        "volume": int(leg.get("volume") or 0),
+        "oi": int(oi),
+    }
+
+
+def _find_verified_contract_quote(chain: dict[str, Any], strike: float, option_type: str) -> dict[str, Any] | None:
+    for r in chain.get("rows") or []:
+        if abs(float(r.get("strike", -1)) - float(strike)) < 1e-6:
+            leg = r.get("ce" if option_type == "CE" else "pe") or {}
+            ltp = leg.get("ltp")
+            if ltp is not None and float(ltp) > 0:
+                return {"ltp": float(ltp), "bid": leg.get("bid"), "ask": leg.get("ask"), "oi": leg.get("oi")}
+    return None
+
+
+def run_single_auto_cycle(
+    force_market_open: bool = False,
+    candle_fetcher=None,
+    option_chain_fetcher=None,
+    vix_fetcher=None,
+    now_utc_override: datetime | None = None,
+) -> dict[str, Any]:
+    """Execute one resilient, verified-data-only automatic PAPER/DEMO cycle."""
     poll_s = max(15, get_settings().auto_paper_poll_seconds)
     now_utc = now_utc_override or datetime.now(timezone.utc)
     now_ist = now_utc.astimezone(KOLKATA_TZ)
@@ -182,9 +229,6 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
         _state["consecutive_errors"] = 0
         return {"decision": "MARKET_CLOSED_IST", "executed": False}
 
-    fetch_fn = candle_fetcher or _fetch_public_5m_candles
-    vix_val = (vix_fetcher or _fetch_public_vix)()
-
     db = SessionLocal()
     try:
         risk = get_risk_config(db)
@@ -193,24 +237,36 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
             _state["last_successful_cycle_ist"] = now_ist.isoformat()
             return {"decision": "KILL_SWITCH_ACTIVE", "executed": False}
 
-        # 1. Monitor any open DEMO position first (SL / trailing / target / 15:15 IST EOD).
+        # Enforce verified Upstox data unless caller explicitly injected BOTH candle & option chain fetchers (isolated unit tests).
+        using_injected = candle_fetcher is not None and option_chain_fetcher is not None
+        if not using_injected and not UpstoxReadOnlyClient().is_configured():
+            _state["last_decision"] = "NO VERIFIED OPTION DATA – NO TRADE"
+            _state["last_data_status"] = "DATA UNAVAILABLE"
+            _state["last_successful_cycle_ist"] = now_ist.isoformat()
+            _state["consecutive_errors"] = 0
+            return {
+                "decision": "NO VERIFIED OPTION DATA – NO TRADE",
+                "executed": False,
+                "reason": "UPSTOX_ANALYTICS_TOKEN not configured; simulated/Black-Scholes proxy pricing disabled.",
+            }
+
+        fetch_fn = candle_fetcher or _fetch_upstox_5m_candles
+        chain_fn = option_chain_fetcher or _fetch_upstox_option_chain
+        vix_val = (vix_fetcher or _fetch_upstox_vix)()
+
+        # 1. Monitor any open DEMO position using ONLY ACTUAL option chain LTP (no Black-Scholes proxy!).
         open_pos = db.query(Position).filter(Position.mode == "DEMO", Position.status == "OPEN").first()
         if open_pos:
             inst = db.query(Instrument).filter(Instrument.id == open_pos.instrument_id).first()
             sym = inst.symbol if inst else "NIFTY"
-            df = fetch_fn(TICKER_MAP.get(sym, "^NSEI"))
-            if df.empty:
-                _state["last_decision"] = "DATA_UNAVAILABLE_MONITOR"
-                _state["last_data_status"] = "EMPTY_FEED"
+            chain = chain_fn(sym)
+            q = _find_verified_contract_quote(chain, open_pos.strike, open_pos.option_type)
+            if not q:
+                _state["last_decision"] = "NO VERIFIED OPTION DATA – HOLD/NO ACTION"
+                _state["last_data_status"] = "DATA UNAVAILABLE"
                 return {"decision": "DATA_UNAVAILABLE", "executed": False}
-            latest_ts = int(df["timestamp"].iloc[-1])
-            _state["last_bar_age_seconds"] = max(0, int(now_utc.timestamp()) - latest_ts)
-            _state["last_data_status"] = "OK_YAHOO_5M"
-
-            spot = float(df["close"].iloc[-1])
-            bs = black_scholes_greeks(spot, open_pos.strike, 5.0 / 365.0, vix_val / 100.0, option_type=open_pos.option_type)
-            est_ltp = max(0.5, round(bs["price"], 2))
-            tick_res = tick_demo_position(db, open_pos.id, est_ltp, strategy_code="PAPER_RESEARCH_AUTO", now_utc=now_utc)
+            _state["last_data_status"] = chain.get("status", "VERIFIED LIVE")
+            tick_res = tick_demo_position(db, open_pos.id, q["ltp"], strategy_code="UPSTOX_AUTO_PAPER", now_utc=now_utc)
             _state["last_decision"] = f"MONITOR:{tick_res['action']}"
             _state["last_successful_cycle_ist"] = now_ist.isoformat()
             _state["consecutive_errors"] = 0
@@ -219,61 +275,93 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
                 db.commit()
             return {"decision": _state["last_decision"], "executed": tick_res["action"] == "CLOSED", "detail": tick_res}
 
-        # 2. Evaluate explicitly enabled strategies, or top-3 research candidates for DEMO paper run.
+        # 2. Evaluate enabled strategies using verified OHLC candles + verified Upstox option quotes.
         enabled_codes = {s.code for s in db.query(Strategy).filter(Strategy.is_enabled.is_(True)).all()}
         active_codes = enabled_codes if enabled_codes else set(DEFAULT_RESEARCH_CODES)
         strat_instances = [cls() for cls in ALL_STRATEGIES if cls.code in active_codes]
 
         any_feed_ok = False
         rejected_this_cycle = False
-        for sym in ("SENSEX", "NIFTY", "BANKNIFTY"):
+        for sym in ("NIFTY", "BANKNIFTY", "SENSEX"):
             try:
-                df = fetch_fn(TICKER_MAP[sym])
+                df = fetch_fn(sym)
+                chain = chain_fn(sym)
             except Exception as exc:
                 _state["last_error"] = f"{sym}: {type(exc).__name__}: {exc}"
-                _state["last_data_status"] = "FEED_ERROR"
-                write_system_log(db, "ERROR", "auto_trader", f"Market feed error for {sym}: {type(exc).__name__}: {exc}")
+                _state["last_data_status"] = "DISCONNECTED"
+                write_system_log(db, "ERROR", "auto_trader", f"Upstox feed error for {sym}: {type(exc).__name__}: {exc}")
                 db.commit()
                 continue
-            if len(df) < 55:
+            if len(df) < 55 or not chain.get("rows"):
                 continue
 
             any_feed_ok = True
             latest_ts = int(df["timestamp"].iloc[-1])
             _state["last_bar_age_seconds"] = max(0, int(now_utc.timestamp()) - latest_ts)
-            _state["last_data_status"] = "OK_YAHOO_5M"
-
-            spot = float(df["close"].iloc[-1])
-            step = STRIKE_STEP_MAP[sym]
-            atm_strike = float(round(spot / step) * step)
-            expiry = next_reference_expiry(sym, now_ist.date())
+            _state["last_data_status"] = chain.get("status", "DELAYED")
+            pcr_oi = chain.get("pcr_oi")
 
             for strat in strat_instances:
-                sig = strat.evaluate(df, {"vix": vix_val})
+                sig = strat.evaluate(df, {"vix": vix_val or 0.0, "pcr_oi": pcr_oi or 0.0})
                 if sig.action not in ("BUY CALL", "BUY PUT"):
                     continue
                 opt_type = "CE" if sig.action == "BUY CALL" else "PE"
-                bs = black_scholes_greeks(spot, atm_strike, 5.0 / 365.0, vix_val / 100.0, option_type=opt_type)
-                entry_p = max(20.0, round(bs["price"], 2))
+                leg = _find_verified_atm_leg(chain, opt_type)
+                if not leg:
+                    _record_rejection(
+                        db,
+                        now_ist=now_ist,
+                        symbol=sym,
+                        strategy_code=strat.code,
+                        option_type=opt_type,
+                        strike=float(chain.get("atm_strike") or 0),
+                        bar_ts=latest_ts,
+                        planned_loss_inr=None,
+                        max_risk_inr=risk["max_risk_per_trade_inr"],
+                        reasons=["NO_VERIFIED_OPTION_QUOTE"],
+                        reason_text="NO VERIFIED OPTION DATA – NO TRADE (missing LTP/bid/ask/OI).",
+                    )
+                    rejected_this_cycle = True
+                    continue
+
+                exp_chk = validate_expiry_date(str(leg["expiry_date"] or ""), as_of=now_ist.date())
+                if not exp_chk["valid"]:
+                    _record_rejection(
+                        db,
+                        now_ist=now_ist,
+                        symbol=sym,
+                        strategy_code=strat.code,
+                        option_type=opt_type,
+                        strike=leg["strike"],
+                        bar_ts=latest_ts,
+                        planned_loss_inr=None,
+                        max_risk_inr=risk["max_risk_per_trade_inr"],
+                        reasons=[exp_chk["reason"]],
+                        reason_text=f"Expired/invalid expiry: {leg['expiry_date']}",
+                    )
+                    rejected_this_cycle = True
+                    continue
+
+                entry_p = leg["ltp"]
                 sl_p = round(entry_p * 0.92, 2)
                 tp_p = round(entry_p * 1.24, 2)
                 res = execute_demo_order(
                     db,
                     symbol=sym,
                     option_type=opt_type,
-                    strike=atm_strike,
-                    expiry_date=expiry,
+                    strike=leg["strike"],
+                    expiry_date=str(leg["expiry_date"]),
                     entry_price=entry_p,
                     stop_loss_price=sl_p,
                     target_price=tp_p,
-                    bid=round(max(0.05, entry_p - 0.25), 2),
-                    ask=round(entry_p + 0.25, 2),
+                    bid=leg["bid"],
+                    ask=leg["ask"],
                     strategy_code=strat.code,
-                    market_data_source="SIMULATED_OPTION_PROXY",
+                    market_data_source=chain.get("data_provider", "UPSTOX_V2_REST"),
                     now_utc=now_utc,
                 )
                 if res.get("accepted"):
-                    write_system_log(db, "INFO", "auto_trader", f"ENTERED {res['trading_symbol']} via {strat.code} [SIMULATED_OPTION_PROXY]", metadata=res)
+                    write_system_log(db, "INFO", "auto_trader", f"ENTERED {res['trading_symbol']} via {strat.code} [VERIFIED_UPSTOX_QUOTE]", metadata=res)
                     db.commit()
                     _state["last_decision"] = f"ENTERED:{res['trading_symbol']}"
                     _state["last_successful_cycle_ist"] = now_ist.isoformat()
@@ -289,7 +377,7 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
                     symbol=sym,
                     strategy_code=strat.code,
                     option_type=opt_type,
-                    strike=atm_strike,
+                    strike=leg["strike"],
                     bar_ts=latest_ts,
                     planned_loss_inr=sizing.get("planned_loss_inr"),
                     max_risk_inr=risk["max_risk_per_trade_inr"],
@@ -298,76 +386,6 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
                 )
                 _state["last_decision"] = f"REJECTED:{sym}:{','.join(reasons)}"
 
-        # 3. Also run isolated UNRESTRICTED PAPER_RESEARCH cycle (₹25,000, no ₹250/₹500 cap, max 5 trades/day, dynamic exits).
-        try:
-            open_res_pos = db.query(Position).filter(Position.mode == RESEARCH_MODE_NAME, Position.status == "OPEN").first()
-            if open_res_pos:
-                inst_r = db.query(Instrument).filter(Instrument.id == open_res_pos.instrument_id).first()
-                sym_r = inst_r.symbol if inst_r else "NIFTY"
-                df_r = fetch_fn(TICKER_MAP.get(sym_r, "^NSEI"))
-                if not df_r.empty:
-                    spot_r = float(df_r["close"].iloc[-1])
-                    bs_r = black_scholes_greeks(spot_r, open_res_pos.strike, 5.0 / 365.0, vix_val / 100.0, option_type=open_res_pos.option_type)
-                    est_ltp_r = max(0.5, round(bs_r["price"], 2))
-                    # Detect simple momentum reversal on underlying last 3 closes.
-                    closes = df_r["close"].tail(3).tolist()
-                    trend_rev = len(closes) == 3 and (
-                        (open_res_pos.option_type == "CE" and closes[-1] < closes[-2] < closes[-3])
-                        or (open_res_pos.option_type == "PE" and closes[-1] > closes[-2] > closes[-3])
-                    )
-                    tick_research_position(
-                        db,
-                        open_res_pos.id,
-                        est_ltp_r,
-                        trend_reversed=trend_rev,
-                        exit_method=DEFAULT_EXIT_METHOD,
-                        now_utc=now_utc,
-                    )
-            else:
-                for sym_r in ("SENSEX", "NIFTY", "BANKNIFTY"):
-                    try:
-                        df_r = fetch_fn(TICKER_MAP[sym_r])
-                    except Exception:
-                        continue
-                    if len(df_r) < 55:
-                        continue
-                    spot_r = float(df_r["close"].iloc[-1])
-                    step_r = STRIKE_STEP_MAP[sym_r]
-                    atm_r = float(round(spot_r / step_r) * step_r)
-                    exp_r = next_reference_expiry(sym_r, now_ist.date())
-                    entered_r = False
-                    for strat_r in strat_instances:
-                        sig_r = strat_r.evaluate(df_r, {"vix": vix_val})
-                        if sig_r.action not in ("BUY CALL", "BUY PUT"):
-                            continue
-                        opt_r = "CE" if sig_r.action == "BUY CALL" else "PE"
-                        bs_r = black_scholes_greeks(spot_r, atm_r, 5.0 / 365.0, vix_val / 100.0, option_type=opt_r)
-                        ep_r = max(20.0, round(bs_r["price"], 2))
-                        sl_r = round(ep_r * 0.90, 2)  # Initial technical stop (never narrowed!)
-                        rr = submit_research_entry(
-                            db,
-                            symbol=sym_r,
-                            option_type=opt_r,
-                            strike=atm_r,
-                            expiry_date=exp_r,
-                            entry_price=ep_r,
-                            technical_stop_loss=sl_r,
-                            bid=round(max(0.05, ep_r - 0.25), 2),
-                            ask=round(ep_r + 0.25, 2),
-                            strategy_code=strat_r.code,
-                            exit_method=DEFAULT_EXIT_METHOD,
-                            data_source_label="SIMULATED_OPTION_PROXY",
-                            now_utc=now_utc,
-                        )
-                        if rr.get("accepted"):
-                            entered_r = True
-                            _state["last_decision"] = f"RESEARCH_ENTERED:{rr['trading_symbol']}({strat_r.code})"
-                            break
-                    if entered_r:
-                        break
-        except Exception as exc_r:
-            logger.exception("Isolated PAPER_RESEARCH cycle error: %s", exc_r)
-
         if any_feed_ok:
             _state["last_successful_cycle_ist"] = now_ist.isoformat()
             _state["consecutive_errors"] = 0
@@ -375,8 +393,8 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
                 _state["last_decision"] = "NO_SIGNAL"
             return {"decision": _state["last_decision"], "executed": False}
 
-        _state["last_decision"] = "FEED_UNAVAILABLE"
-        return {"decision": "FEED_UNAVAILABLE", "executed": False}
+        _state["last_decision"] = "NO VERIFIED OPTION DATA – NO TRADE"
+        return {"decision": "NO VERIFIED OPTION DATA – NO TRADE", "executed": False}
     except Exception as exc:
         _state["cycles_failed"] += 1
         _state["consecutive_errors"] += 1
@@ -403,7 +421,12 @@ async def start_auto_trader_background_task() -> None:
 
     db = SessionLocal()
     try:
-        write_system_log(db, "INFO", "auto_trader", f"Auto PAPER/DEMO scheduler started (poll={settings.auto_paper_poll_seconds}s, LIVE_TRADING_ENABLED=false)")
+        write_system_log(
+            db,
+            "INFO",
+            "auto_trader",
+            f"Auto PAPER/DEMO scheduler started (Upstox read-only required, NO fake option proxies, LIVE_TRADING_ENABLED=false)",
+        )
         db.commit()
     finally:
         db.close()

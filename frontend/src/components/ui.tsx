@@ -103,11 +103,29 @@ export function EmptyState({
   );
 }
 
-export function SimulatedNotice({ text }: { text?: string }) {
+export function DataStatusBadge({ status }: { status?: string | null }) {
+  const s = (status || "DATA UNAVAILABLE").toUpperCase();
+  let variant: "good" | "warn" | "bad" | "neutral" | "simulated" | "paper" = "neutral";
+  if (s === "VERIFIED LIVE") variant = "good";
+  else if (s === "DELAYED") variant = "paper";
+  else if (s === "STALE") variant = "warn";
+  else if (s === "SIMULATED") variant = "simulated";
+  else if (s === "DISCONNECTED" || s === "DATA_CONFLICT" || s === "DATA UNAVAILABLE") variant = "bad";
+  return <Badge variant={variant}>{s}</Badge>;
+}
+
+export function SimulatedNotice({ text, status }: { text?: string; status?: string }) {
+  const s = (status || "DATA UNAVAILABLE").toUpperCase();
+  const isLive = s === "VERIFIED LIVE";
+  const boxClass = isLive
+    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+    : s === "SIMULATED"
+      ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+      : "border-rose-500/35 bg-rose-500/10 text-rose-200";
   return (
-    <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-      <span className="font-semibold">SIMULATED DATA:</span>{" "}
-      {text ?? "Displayed prices, candles, and option chain figures are synthetic placeholders for UI verification only. Never use them for real trading."}
+    <div className={`rounded-lg border px-3 py-2 text-xs ${boxClass}`}>
+      <span className="font-semibold">{s}:</span>{" "}
+      {text ?? "No fake, static, or cached market prices are displayed. Configure UPSTOX_ANALYTICS_TOKEN for verified Upstox V3 read-only live data."}
     </div>
   );
 }

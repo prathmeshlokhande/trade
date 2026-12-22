@@ -25,8 +25,9 @@ class Settings(BaseSettings):
     # Safety lock: live trading is OFF by default.
     default_trading_mode: str = "PAPER"
     live_trading_enabled: bool = False
-    data_source: str = "SIMULATED"
+    data_source: str = "UPSTOX_READ_ONLY"
     max_data_staleness_seconds: int = 15
+    max_data_delay_seconds: int = 60
 
     # Database: SQLite locally; switch to postgresql+psycopg:// for PostgreSQL.
     database_url: str = "sqlite:///./data/ai_algo_trading.db"
@@ -50,6 +51,9 @@ class Settings(BaseSettings):
     upstox_api_key: str = ""
     upstox_api_secret: str = ""
     upstox_redirect_uri: str = "http://127.0.0.1:8000/api/v1/integrations/upstox/callback"
+    # Official Upstox Read-Only Analytics Token (1-year validity, GET/WSS only — NO order placement)
+    upstox_analytics_token: str = ""
+    upstox_ws_mode: str = "full"
 
     # Upstox OFFICIAL Sandbox (strictly isolated from live credentials & URLs)
     upstox_sandbox_base_url: str = "https://sandbox.upstox.com"

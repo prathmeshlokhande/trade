@@ -10,8 +10,9 @@ from backend.app.core.config import get_settings
 from backend.app.db.models import AuditLog, BrokerConfig, CapitalLedger, Position, SystemLog, SystemSetting, Trade
 from backend.app.db.session import get_db
 from backend.app.schemas.api import KillSwitchRequest, ModeChangeRequest, RiskConfigUpdate, SettingUpdateRequest
+from backend.app.api.routes.market import get_verified_market_status
+from backend.app.engines.upstox_market_data import feed_manager
 from backend.app.services.audit_service import write_audit, write_notification, write_risk_event, write_system_log
-from backend.app.services.market_data import get_market_status_ist
 from backend.app.services.risk_service import evaluate_live_readiness, get_risk_config, get_setting, set_setting
 
 router = APIRouter(prefix="/api/v1/system", tags=["system"])
@@ -34,15 +35,19 @@ def health(db: Session = Depends(get_db)):
     settings = get_settings()
     kill_active = bool(get_setting(db, "kill_switch_active", False))
     mode = str(get_setting(db, "trading_mode", "PAPER"))
-    data_source = str(get_setting(db, "active_data_source", "SIMULATED"))
+    wl = feed_manager.get_watchlist()
     return {
         "status": "ok",
         "app_name": settings.app_name,
         "mode": "HALTED" if kill_active else mode,
         "live_trading_enabled": False,
         "kill_switch_active": kill_active,
-        "data_source": data_source,
-        "is_live_data": False,
+        "data_source": wl["status"],
+        "data_provider": wl["data_provider"],
+        "is_live_data": wl["is_live_data"],
+        "ws_connected": wl["ws_connected"],
+        "ws_state": wl["ws_state"],
+        "token_configured": wl["token_configured"],
         "database_dialect": db.bind.dialect.name if db.bind else "unknown",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
@@ -79,7 +84,11 @@ def overview(db: Session = Depends(get_db)):
     connected_live_brokers = [b.display_name for b in brokers if b.connection_status == "CONNECTED_VERIFIED"]
     kill_active = bool(get_setting(db, "kill_switch_active", False))
     mode = str(get_setting(db, "trading_mode", "PAPER"))
-    data_source = str(get_setting(db, "active_data_source", "SIMULATED"))
+    wl = feed_manager.get_watchlist()
+    max_age = max(
+        (i["data_age_seconds"] for i in wl["items"] if i.get("data_age_seconds") is not None),
+        default=None,
+    )
 
     return {
         "cards": {
@@ -94,13 +103,21 @@ def overview(db: Session = Depends(get_db)):
             "max_drawdown_pct": max_drawdown,
             "profit_factor": profit_factor,
             "total_trades": total_trades,
-            "market_status": get_market_status_ist(),
-            "broker_connection_status": "CONNECTED" if connected_live_brokers else "SIMULATED_ONLY (NO LIVE BROKER)",
+            "market_status": get_verified_market_status(),
+            "broker_connection_status": (
+                "UPSTOX_READ_ONLY (WS CONNECTED)"
+                if wl["ws_connected"]
+                else ("CONNECTED" if connected_live_brokers else "DISCONNECTED (NO TOKEN)")
+            ),
             "data_freshness": {
-                "data_source": data_source,
-                "is_live_data": False,
-                "label": "SIMULATED FEED" if data_source == "SIMULATED" else data_source,
-                "staleness_seconds": 0,
+                "data_source": wl["status"],
+                "data_provider": wl["data_provider"],
+                "is_live_data": wl["is_live_data"],
+                "label": wl["status"],
+                "staleness_seconds": max_age,
+                "ws_connected": wl["ws_connected"],
+                "ws_state": wl["ws_state"],
+                "token_configured": wl["token_configured"],
             },
             "operating_mode": "HALTED" if kill_active else mode,
             "kill_switch_active": kill_active,

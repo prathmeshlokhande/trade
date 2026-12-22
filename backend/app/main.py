@@ -17,6 +17,7 @@ from backend.app.db.migrations import run_migrations
 from backend.app.db.seed import seed_database
 from backend.app.db.session import Base, SessionLocal, engine
 from backend.app.engines.auto_trader_loop import start_auto_trader_background_task
+from backend.app.engines.upstox_market_data import feed_manager, start_upstox_ws_background_task
 
 
 def init_db() -> None:
@@ -37,15 +38,18 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     configure_logging(settings.log_level)
     init_db()
+    ws_task = asyncio.create_task(start_upstox_ws_background_task())
     task = asyncio.create_task(start_auto_trader_background_task())
     try:
         yield
     finally:
+        ws_task.cancel()
         task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for t in (ws_task, task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
 
 
 def create_app() -> FastAPI:
@@ -91,12 +95,14 @@ def create_app() -> FastAPI:
     else:
         @app.get("/")
         def root():
+            wl = feed_manager.get_watchlist()
             return {
                 "app": settings.app_name,
-                "version": "0.2.0",
+                "version": "0.3.0",
                 "mode": "PAPER",
                 "live_trading_enabled": False,
-                "data_source": "SIMULATED",
+                "data_source": wl["status"],
+                "is_live_data": wl["is_live_data"],
                 "docs_url": "/docs",
             }
 
