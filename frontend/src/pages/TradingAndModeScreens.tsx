@@ -197,11 +197,17 @@ export function BacktestingScreen() {
 export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onModeChanged: () => void }) {
   const [msg, setMsg] = useState("");
   const [demo, setDemo] = useState<Record<string, unknown> | null>(null);
+  const [autoStatus, setAutoStatus] = useState<Record<string, unknown> | null>(null);
 
   const loadDemo = () => {
     safeFetchJson<Record<string, unknown>>("/api/v1/demo/dashboard").then(setDemo).catch(() => {});
+    safeFetchJson<Record<string, unknown>>("/api/v1/demo/auto-status").then(setAutoStatus).catch(() => {});
   };
-  useEffect(loadDemo, []);
+  useEffect(() => {
+    loadDemo();
+    const t = window.setInterval(loadDemo, 15000);
+    return () => window.clearInterval(t);
+  }, []);
 
   const switchTo = async (target: "PAPER" | "BACKTEST") => {
     try {
@@ -218,10 +224,42 @@ export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onMo
   const evalRows = (demo?.provider_evaluation as Array<Record<string, unknown>>) ?? [];
   const positions = (demo?.active_positions as Array<Record<string, unknown>>) ?? [];
   const orders = (demo?.orders as Array<Record<string, unknown>>) ?? [];
+  const rejections = (autoStatus?.recent_rejections as Array<Record<string, unknown>>) ?? [];
 
   return (
     <div className="space-y-4">
-      <Panel title="Official Sandbox & Demo Trading Account" subtitle="Separate virtual INR 25,000 ledger — Upstox Sandbox (https://sandbox.upstox.com) with production URL hard-blocked">
+      <Panel title="Auto-Paper Scheduler Health & Heartbeat" subtitle="Monitors continuous automated cycles, crash recovery, data freshness & rejected signals">
+        <div className="grid grid-cols-2 gap-3 text-xs md:grid-cols-4">
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3">
+            <div className="text-terminal-muted">Scheduler Status</div>
+            <div className="mt-1 font-semibold">
+              <Badge variant={autoStatus?.running ? "good" : "warn"}>{autoStatus?.running ? "RUNNING" : "STOPPED"}</Badge>
+              <span className="ml-2 text-slate-300">{String(autoStatus?.cycles_completed ?? 0)} cycles</span>
+            </div>
+            <div className="mt-1 text-[11px] text-slate-400">Failed: {String(autoStatus?.cycles_failed ?? 0)} • Recovered: {String(autoStatus?.restarts_recovered ?? 0)}</div>
+          </div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3">
+            <div className="text-terminal-muted">Last Successful Cycle (IST)</div>
+            <div className="mt-1 truncate font-mono text-[11px] text-sky-300">{String(autoStatus?.last_successful_cycle_ist ?? "None yet")}</div>
+            <div className="mt-1 text-[11px] text-slate-400">Decision: {String(autoStatus?.last_decision ?? "IDLE")}</div>
+          </div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3">
+            <div className="text-terminal-muted">Next Cycle (IST)</div>
+            <div className="mt-1 truncate font-mono text-[11px] text-slate-100">{String(autoStatus?.next_cycle_ist ?? "Pending")}</div>
+            <div className="mt-1 text-[11px] text-slate-400">Poll: {String(autoStatus?.poll_interval_seconds ?? 60)}s</div>
+          </div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3">
+            <div className="text-terminal-muted">Feed &amp; Rejected Signals</div>
+            <div className="mt-1 font-semibold text-amber-300">{String(autoStatus?.rejected_signals_count ?? 0)} rejected</div>
+            <div className="mt-1 text-[11px] text-slate-400">Feed: {String(autoStatus?.last_data_status ?? "PENDING")} {autoStatus?.last_bar_age_seconds !== null && autoStatus?.last_bar_age_seconds !== undefined ? `(${String(autoStatus.last_bar_age_seconds)}s old)` : ""}</div>
+          </div>
+        </div>
+        {Boolean(autoStatus?.last_error) && (
+          <div className="mt-2 rounded border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-200">Last Error: {String(autoStatus?.last_error)}</div>
+        )}
+      </Panel>
+
+      <Panel title="Official Sandbox & Demo Trading Account" subtitle="Separate virtual INR 15,000 ledger — Upstox Sandbox (https://sandbox.upstox.com) with production URL hard-blocked">
         <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
           <Badge variant={demo?.execution_backend === "SANDBOX_EXECUTION" ? "good" : "warn"}>EXEC: {String(demo?.execution_backend ?? "LOADING")}</Badge>
           <Badge variant="simulated">DATA: {String(demo?.market_data_source ?? "SIMULATED_MARKET_DATA")}</Badge>
@@ -233,11 +271,46 @@ export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onMo
         </div>
         {msg && <div className="mb-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{msg}</div>}
         <div className="grid grid-cols-2 gap-3 text-xs md:grid-cols-4">
-          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3"><div className="text-terminal-muted">Starting Virtual Balance</div><div className="mt-1 font-semibold">₹{Number(acc.starting_balance ?? 25000).toLocaleString("en-IN")}</div></div>
-          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3"><div className="text-terminal-muted">Available Balance</div><div className="mt-1 font-semibold text-sky-300">₹{Number(acc.available_balance ?? 25000).toLocaleString("en-IN")}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3"><div className="text-terminal-muted">Starting Virtual Balance</div><div className="mt-1 font-semibold">₹{Number(acc.starting_balance ?? 15000).toLocaleString("en-IN")}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3"><div className="text-terminal-muted">Available Balance</div><div className="mt-1 font-semibold text-sky-300">₹{Number(acc.available_balance ?? 15000).toLocaleString("en-IN")}</div></div>
           <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3"><div className="text-terminal-muted">Invested / Charges</div><div className="mt-1 font-semibold">₹{Number(acc.invested_amount ?? 0).toFixed(2)} / ₹{Number(acc.trading_charges ?? 0).toFixed(2)}</div></div>
           <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3"><div className="text-terminal-muted">Net P&amp;L / Win Rate</div><div className="mt-1 font-semibold">₹{Number(acc.net_pnl ?? 0).toFixed(2)} / {acc.win_rate_pct === null || acc.win_rate_pct === undefined ? "N/A" : `${acc.win_rate_pct}%`}</div></div>
         </div>
+      </Panel>
+
+      <Panel title={`Recent Rejected Signals (${rejections.length})`} subtitle="Explains exactly why automated setups were blocked by risk protection (stop loss is never narrowed)">
+        {rejections.length === 0 ? (
+          <EmptyState title="No rejected signals in current session buffer" description="During live IST market hours, every signal blocked by risk/budget/liquidity limits appears here with exact reason and planned loss." />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[11px]">
+              <thead className="border-b border-terminal-border text-terminal-muted">
+                <tr>
+                  <th className="py-1.5 pr-3">Time (IST)</th>
+                  <th className="py-1.5 pr-3">Contract</th>
+                  <th className="py-1.5 pr-3">Strategy</th>
+                  <th className="py-1.5 pr-3">Planned Loss / Cap</th>
+                  <th className="py-1.5 pr-3">Reasons</th>
+                  <th className="py-1.5">Detail</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-terminal-border/60">
+                {rejections.slice(0, 15).map((r, idx) => (
+                  <tr key={idx}>
+                    <td className="py-1.5 pr-3 font-mono text-slate-400">{String(r.timestamp_ist).slice(0, 19).replace("T", " ")}</td>
+                    <td className="py-1.5 pr-3 font-semibold">{String(r.contract)}</td>
+                    <td className="py-1.5 pr-3 text-sky-300">{String(r.strategy)}</td>
+                    <td className="py-1.5 pr-3 tabular-nums text-rose-300">
+                      {r.planned_loss_inr !== null && r.planned_loss_inr !== undefined ? `₹${Number(r.planned_loss_inr).toFixed(2)}` : "N/A"} / ₹{String(r.max_risk_inr)}
+                    </td>
+                    <td className="py-1.5 pr-3"><Badge variant="warn">{Array.isArray(r.reasons) ? r.reasons.join(", ") : String(r.reasons)}</Badge></td>
+                    <td className="py-1.5 text-slate-300">{String(r.detail)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </Panel>
 
       <Panel title="Official Broker Sandbox Provider Evaluation" subtitle="Free official sandboxes prioritized; no paid subscriptions purchased">

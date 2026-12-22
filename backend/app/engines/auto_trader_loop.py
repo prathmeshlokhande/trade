@@ -1,18 +1,18 @@
-"""Automatic background PAPER/DEMO scheduler (runs Mon-Fri 09:15-15:30 IST when enabled).
+"""Automatic background PAPER/DEMO scheduler (runs Mon-Fri 09:15-15:30 IST).
 
-SAFETY & HONESTY INVARIANTS:
-- NEVER executes real-money LIVE orders (`LIVE_TRADING_ENABLED=false` enforced).
-- Fetches real free delayed public index candles (Yahoo Finance v8) for NIFTY/BANKNIFTY/SENSEX/VIX.
-- Option premiums are Black-Scholes proxies strictly tagged `SIMULATED_OPTION_PROXY` when no
-  authorized broker option-chain feed is configured.
-- Routes executions to official Upstox Sandbox if `UPSTOX_SANDBOX_ACCESS_TOKEN` is set,
-  otherwise falls back transparently to local `PAPER_FALLBACK` DEMO ledger.
-- Respects all risk limits (`₹250`/trade, `₹500`/day, max `2` trades/day, `1:2` net R:R, `1` open
-  position, `15:15 IST` EOD square-off, kill switch).
+Includes:
+- Automatic crash recovery & watchdog loop (never dies on transient error).
+- Heartbeat timestamps: started_at_ist, last_heartbeat_ist, last_successful_cycle_ist, next_cycle_ist.
+- Structured persistent execution logs written to `system_logs` (with per-bar dedup).
+- Detailed `recent_rejections[]` ring buffer exposed to the dashboard via `/api/v1/demo/auto-status`.
+- Real free delayed Yahoo Finance index feed (`^NSEI`, `^NSEBANK`, `^BSESN`, `^INDIAVIX`) with
+  freshness measurement and strict no-fake-candle failure handling.
+- HARD SAFETY: `LIVE_TRADING_ENABLED=false` enforced; risk limits are NEVER weakened silently.
 """
 
 import asyncio
-from datetime import datetime, timezone
+from collections import deque
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any
 from urllib.parse import quote
@@ -39,14 +39,27 @@ TICKER_MAP = {
 STRIKE_STEP_MAP = {"NIFTY": 50, "BANKNIFTY": 100, "SENSEX": 100}
 DEFAULT_RESEARCH_CODES = ("ORB", "SR_BREAKOUT", "VOL_EXPANSION")
 
+_recent_rejections: deque[dict[str, Any]] = deque(maxlen=40)
+_seen_rejection_bar_keys: set[tuple[str, str, int]] = set()
+
 _state: dict[str, Any] = {
     "enabled": False,
     "running": False,
+    "started_at_ist": None,
     "cycles_completed": 0,
+    "cycles_failed": 0,
+    "consecutive_errors": 0,
+    "restarts_recovered": 0,
+    "last_heartbeat_ist": None,
     "last_run_utc": None,
     "last_run_ist": None,
+    "last_successful_cycle_ist": None,
+    "next_cycle_ist": None,
     "last_decision": "IDLE",
     "last_error": "",
+    "last_data_status": "PENDING",
+    "last_bar_age_seconds": None,
+    "rejected_signals_count": 0,
     "data_feed_label": "PUBLIC_YAHOO_INDEX + BS_SIMULATED_OPTION_PROXY",
     "live_trading_enabled": False,
 }
@@ -55,6 +68,7 @@ _state: dict[str, Any] = {
 def get_scheduler_status() -> dict[str, Any]:
     return {
         **_state,
+        "recent_rejections": list(_recent_rejections),
         "market_open_ist": is_market_open_ist(),
         "timezone": "Asia/Kolkata",
         "poll_interval_seconds": get_settings().auto_paper_poll_seconds,
@@ -74,7 +88,16 @@ def _fetch_public_5m_candles(ticker: str) -> pd.DataFrame:
         o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
         if None in (o, h, l, c) or o <= 0 or h < l or c <= 0:
             continue
-        rows.append({"timestamp": int(ts), "open": float(o), "high": float(h), "low": float(l), "close": float(c), "volume": int(q["volume"][i] or 0)})
+        rows.append(
+            {
+                "timestamp": int(ts),
+                "open": float(o),
+                "high": float(h),
+                "low": float(l),
+                "close": float(c),
+                "volume": int(q["volume"][i] or 0),
+            }
+        )
     if not rows:
         return pd.DataFrame()
     return pd.DataFrame(rows).drop_duplicates(subset=["timestamp"]).sort_values("timestamp").tail(100).reset_index(drop=True)
@@ -90,16 +113,65 @@ def _fetch_public_vix() -> float:
     return 13.5
 
 
-def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, vix_fetcher=None) -> dict[str, Any]:
-    """Execute one idempotent, risk-checked automatic PAPER/DEMO cycle."""
-    now_utc = datetime.now(timezone.utc)
+def _record_rejection(
+    db,
+    *,
+    now_ist: datetime,
+    symbol: str,
+    strategy_code: str,
+    option_type: str,
+    strike: float,
+    bar_ts: int,
+    planned_loss_inr: float | None,
+    max_risk_inr: float,
+    reasons: list[str],
+    reason_text: str,
+) -> None:
+    _state["rejected_signals_count"] += 1
+    entry = {
+        "timestamp_ist": now_ist.isoformat(),
+        "symbol": symbol,
+        "strategy": strategy_code,
+        "contract": f"{symbol} {int(strike)} {option_type}",
+        "planned_loss_inr": planned_loss_inr,
+        "max_risk_inr": max_risk_inr,
+        "reasons": reasons,
+        "detail": reason_text,
+    }
+    _recent_rejections.appendleft(entry)
+
+    # Deduplicate DB system_logs per (symbol, strategy, 5m bar) to keep logs readable.
+    key = (symbol, strategy_code, bar_ts)
+    if key not in _seen_rejection_bar_keys:
+        if len(_seen_rejection_bar_keys) > 2000:
+            _seen_rejection_bar_keys.clear()
+        _seen_rejection_bar_keys.add(key)
+        write_system_log(
+            db,
+            "WARN",
+            "auto_trader",
+            f"REJECTED {symbol} {int(strike)} {option_type} ({strategy_code}): {', '.join(reasons)} | {reason_text}",
+            metadata=entry,
+        )
+        db.commit()
+
+
+def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, vix_fetcher=None, now_utc_override: datetime | None = None) -> dict[str, Any]:
+    """Execute one resilient, risk-checked automatic PAPER/DEMO cycle."""
+    poll_s = max(15, get_settings().auto_paper_poll_seconds)
+    now_utc = now_utc_override or datetime.now(timezone.utc)
     now_ist = now_utc.astimezone(KOLKATA_TZ)
     _state["last_run_utc"] = now_utc.isoformat()
     _state["last_run_ist"] = now_ist.isoformat()
+    _state["last_heartbeat_ist"] = now_ist.isoformat()
+    _state["next_cycle_ist"] = (now_ist + timedelta(seconds=poll_s)).isoformat()
     _state["cycles_completed"] += 1
 
     if not force_market_open and not is_market_open_ist(now_ist):
         _state["last_decision"] = "MARKET_CLOSED_IST"
+        _state["last_data_status"] = "MARKET_CLOSED"
+        _state["last_successful_cycle_ist"] = now_ist.isoformat()
+        _state["consecutive_errors"] = 0
         return {"decision": "MARKET_CLOSED_IST", "executed": False}
 
     fetch_fn = candle_fetcher or _fetch_public_5m_candles
@@ -110,6 +182,7 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
         risk = get_risk_config(db)
         if risk["kill_switch_active"]:
             _state["last_decision"] = "KILL_SWITCH_ACTIVE"
+            _state["last_successful_cycle_ist"] = now_ist.isoformat()
             return {"decision": "KILL_SWITCH_ACTIVE", "executed": False}
 
         # 1. Monitor any open DEMO position first (SL / trailing / target / 15:15 IST EOD).
@@ -120,27 +193,47 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
             df = fetch_fn(TICKER_MAP.get(sym, "^NSEI"))
             if df.empty:
                 _state["last_decision"] = "DATA_UNAVAILABLE_MONITOR"
+                _state["last_data_status"] = "EMPTY_FEED"
                 return {"decision": "DATA_UNAVAILABLE", "executed": False}
+            latest_ts = int(df["timestamp"].iloc[-1])
+            _state["last_bar_age_seconds"] = max(0, int(now_utc.timestamp()) - latest_ts)
+            _state["last_data_status"] = "OK_YAHOO_5M"
+
             spot = float(df["close"].iloc[-1])
             bs = black_scholes_greeks(spot, open_pos.strike, 5.0 / 365.0, vix_val / 100.0, option_type=open_pos.option_type)
             est_ltp = max(0.5, round(bs["price"], 2))
             tick_res = tick_demo_position(db, open_pos.id, est_ltp, strategy_code="PAPER_RESEARCH_AUTO", now_utc=now_utc)
             _state["last_decision"] = f"MONITOR:{tick_res['action']}"
+            _state["last_successful_cycle_ist"] = now_ist.isoformat()
+            _state["consecutive_errors"] = 0
+            if tick_res["action"] in ("CLOSED", "TRAILING_UPDATED"):
+                write_system_log(db, "INFO", "auto_trader", f"Position {open_pos.trading_symbol}: {tick_res['action']}", metadata=tick_res)
+                db.commit()
             return {"decision": _state["last_decision"], "executed": tick_res["action"] == "CLOSED", "detail": tick_res}
 
-        # 2. Evaluate explicitly enabled strategies, or fallback to top-3 research candidates for DEMO paper run.
+        # 2. Evaluate explicitly enabled strategies, or top-3 research candidates for DEMO paper run.
         enabled_codes = {s.code for s in db.query(Strategy).filter(Strategy.is_enabled.is_(True)).all()}
         active_codes = enabled_codes if enabled_codes else set(DEFAULT_RESEARCH_CODES)
         strat_instances = [cls() for cls in ALL_STRATEGIES if cls.code in active_codes]
 
-        for sym in ("SENSEX", "NIFTY", "BANKNIFTY"):  # SENSEX checked first (smallest ref lot = best fit for INR 15k)
+        any_feed_ok = False
+        rejected_this_cycle = False
+        for sym in ("SENSEX", "NIFTY", "BANKNIFTY"):
             try:
                 df = fetch_fn(TICKER_MAP[sym])
             except Exception as exc:
                 _state["last_error"] = f"{sym}: {type(exc).__name__}: {exc}"
+                _state["last_data_status"] = "FEED_ERROR"
+                write_system_log(db, "ERROR", "auto_trader", f"Market feed error for {sym}: {type(exc).__name__}: {exc}")
+                db.commit()
                 continue
             if len(df) < 55:
                 continue
+
+            any_feed_ok = True
+            latest_ts = int(df["timestamp"].iloc[-1])
+            _state["last_bar_age_seconds"] = max(0, int(now_utc.timestamp()) - latest_ts)
+            _state["last_data_status"] = "OK_YAHOO_5M"
 
             spot = float(df["close"].iloc[-1])
             step = STRIKE_STEP_MAP[sym]
@@ -154,7 +247,6 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
                 opt_type = "CE" if sig.action == "BUY CALL" else "PE"
                 bs = black_scholes_greeks(spot, atm_strike, 5.0 / 365.0, vix_val / 100.0, option_type=opt_type)
                 entry_p = max(20.0, round(bs["price"], 2))
-                # Do NOT narrow SL artificially to force a trade; let risk engine reject cleanly if 1 lot > ₹250.
                 sl_p = round(entry_p * 0.92, 2)
                 tp_p = round(entry_p * 1.24, 2)
                 res = execute_demo_order(
@@ -173,17 +265,45 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
                     now_utc=now_utc,
                 )
                 if res.get("accepted"):
-                    write_system_log(db, "INFO", "auto_trader", f"Auto PAPER/DEMO entry: {res['trading_symbol']} via {strat.code} [SIMULATED_OPTION_PROXY]")
+                    write_system_log(db, "INFO", "auto_trader", f"ENTERED {res['trading_symbol']} via {strat.code} [SIMULATED_OPTION_PROXY]", metadata=res)
                     db.commit()
                     _state["last_decision"] = f"ENTERED:{res['trading_symbol']}"
+                    _state["last_successful_cycle_ist"] = now_ist.isoformat()
+                    _state["consecutive_errors"] = 0
                     return {"decision": "ENTERED", "executed": True, "strategy": strat.code, "result": res}
-                _state["last_decision"] = f"REJECTED:{sym}:{','.join(res.get('rejection_reasons', []))}"
 
-        if _state["last_decision"].startswith("IDLE") or _state["last_decision"] == "MARKET_CLOSED_IST":
-            _state["last_decision"] = "NO_SIGNAL_OR_RISK_FILTERED"
-        return {"decision": _state["last_decision"], "executed": False}
+                rejected_this_cycle = True
+                sizing = res.get("sizing") or {}
+                reasons = res.get("rejection_reasons") or [res.get("status", "REJECTED")]
+                _record_rejection(
+                    db,
+                    now_ist=now_ist,
+                    symbol=sym,
+                    strategy_code=strat.code,
+                    option_type=opt_type,
+                    strike=atm_strike,
+                    bar_ts=latest_ts,
+                    planned_loss_inr=sizing.get("planned_loss_inr"),
+                    max_risk_inr=risk["max_risk_per_trade_inr"],
+                    reasons=reasons,
+                    reason_text=str(sizing.get("reason") or res.get("error") or ""),
+                )
+                _state["last_decision"] = f"REJECTED:{sym}:{','.join(reasons)}"
+
+        if any_feed_ok:
+            _state["last_successful_cycle_ist"] = now_ist.isoformat()
+            _state["consecutive_errors"] = 0
+            if not rejected_this_cycle:
+                _state["last_decision"] = "NO_SIGNAL"
+            return {"decision": _state["last_decision"], "executed": False}
+
+        _state["last_decision"] = "FEED_UNAVAILABLE"
+        return {"decision": "FEED_UNAVAILABLE", "executed": False}
     except Exception as exc:
+        _state["cycles_failed"] += 1
+        _state["consecutive_errors"] += 1
         _state["last_error"] = f"{type(exc).__name__}: {exc}"
+        _state["last_decision"] = "ERROR_WILL_RECOVER"
         logger.exception("Auto-trader cycle error")
         return {"decision": "ERROR", "executed": False, "error": _state["last_error"]}
     finally:
@@ -191,17 +311,37 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
 
 
 async def start_auto_trader_background_task() -> None:
+    """Self-healing scheduler loop that automatically recovers from unexpected cycle errors."""
     settings = get_settings()
     _state["enabled"] = bool(settings.auto_paper_scheduler_enabled)
     if not _state["enabled"]:
         _state["running"] = False
         return
+
+    now_ist = datetime.now(KOLKATA_TZ)
     _state["running"] = True
-    logger.info("Auto PAPER/DEMO scheduler started (poll=%ss, LIVE_TRADING_ENABLED=false)", settings.auto_paper_poll_seconds)
+    _state["started_at_ist"] = now_ist.isoformat()
+    _state["last_heartbeat_ist"] = now_ist.isoformat()
+
+    db = SessionLocal()
+    try:
+        write_system_log(db, "INFO", "auto_trader", f"Auto PAPER/DEMO scheduler started (poll={settings.auto_paper_poll_seconds}s, LIVE_TRADING_ENABLED=false)")
+        db.commit()
+    finally:
+        db.close()
+
     try:
         while True:
-            await asyncio.to_thread(run_single_auto_cycle)
-            await asyncio.sleep(max(15, settings.auto_paper_poll_seconds))
+            try:
+                await asyncio.to_thread(run_single_auto_cycle)
+            except Exception as exc:
+                _state["cycles_failed"] += 1
+                _state["consecutive_errors"] += 1
+                _state["restarts_recovered"] += 1
+                _state["last_error"] = f"WATCHDOG_RECOVERED: {type(exc).__name__}: {exc}"
+                logger.exception("Watchdog recovered auto-trader loop")
+            backoff = min(30, 5 * _state["consecutive_errors"]) if _state["consecutive_errors"] > 0 else 0
+            await asyncio.sleep(max(15, settings.auto_paper_poll_seconds) + backoff)
     except asyncio.CancelledError:
         _state["running"] = False
         logger.info("Auto PAPER/DEMO scheduler stopped.")

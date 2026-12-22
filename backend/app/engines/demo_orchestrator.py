@@ -227,7 +227,12 @@ def execute_demo_order(
         signal_score=0.78,
     )
     if not validation["approved"]:
-        write_risk_event(db, "DEMO_ENTRY_REJECTED", f"Demo entry blocked: {', '.join(validation['rejection_reasons'])}", details=validation)
+        write_risk_event(
+            db,
+            "DEMO_ENTRY_REJECTED",
+            f"Demo entry blocked ({strategy_code} {trading_symbol if 'trading_symbol' in locals() else symbol} {int(strike)} {option_type}): {', '.join(validation['rejection_reasons'])}",
+            details={"strategy_code": strategy_code, "symbol": symbol, "strike": strike, "option_type": option_type, **validation},
+        )
         db.commit()
         return {"accepted": False, **validation}
 

@@ -1,7 +1,7 @@
 """Trading records routes: signals, positions, orders, trades, risk events, live readiness."""
 
 import json
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
@@ -125,8 +125,8 @@ def list_trades(db: Session = Depends(get_db)):
 
 
 @router.get("/risk-events")
-def list_risk_events(db: Session = Depends(get_db)):
-    rows = db.query(RiskEvent).order_by(desc(RiskEvent.id)).limit(100).all()
+def list_risk_events(limit: int = Query(default=200, ge=1, le=1000), db: Session = Depends(get_db)):
+    rows = db.query(RiskEvent).order_by(desc(RiskEvent.id)).limit(limit).all()
     return {
         "items": [
             {
