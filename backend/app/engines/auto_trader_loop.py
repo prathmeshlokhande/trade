@@ -255,6 +255,7 @@ def run_single_auto_cycle(
         vix_val = (vix_fetcher or _fetch_upstox_vix)()
 
         # 1. Monitor any open DEMO position using ONLY ACTUAL option chain LTP (no Black-Scholes proxy!).
+        demo_result: dict[str, Any] | None = None
         open_pos = db.query(Position).filter(Position.mode == "DEMO", Position.status == "OPEN").first()
         if open_pos:
             inst = db.query(Instrument).filter(Instrument.id == open_pos.instrument_id).first()
@@ -264,16 +265,17 @@ def run_single_auto_cycle(
             if not q:
                 _state["last_decision"] = "NO VERIFIED OPTION DATA – HOLD/NO ACTION"
                 _state["last_data_status"] = "DATA UNAVAILABLE"
-                return {"decision": "DATA_UNAVAILABLE", "executed": False}
-            _state["last_data_status"] = chain.get("status", "VERIFIED LIVE")
-            tick_res = tick_demo_position(db, open_pos.id, q["ltp"], strategy_code="UPSTOX_AUTO_PAPER", now_utc=now_utc)
-            _state["last_decision"] = f"MONITOR:{tick_res['action']}"
-            _state["last_successful_cycle_ist"] = now_ist.isoformat()
-            _state["consecutive_errors"] = 0
-            if tick_res["action"] in ("CLOSED", "TRAILING_UPDATED"):
-                write_system_log(db, "INFO", "auto_trader", f"Position {open_pos.trading_symbol}: {tick_res['action']}", metadata=tick_res)
-                db.commit()
-            return {"decision": _state["last_decision"], "executed": tick_res["action"] == "CLOSED", "detail": tick_res}
+                demo_result = {"decision": "DATA_UNAVAILABLE", "executed": False}
+            else:
+                _state["last_data_status"] = chain.get("status", "VERIFIED LIVE")
+                tick_res = tick_demo_position(db, open_pos.id, q["ltp"], strategy_code="UPSTOX_AUTO_PAPER", now_utc=now_utc)
+                _state["last_decision"] = f"MONITOR:{tick_res['action']}"
+                _state["last_successful_cycle_ist"] = now_ist.isoformat()
+                _state["consecutive_errors"] = 0
+                if tick_res["action"] in ("CLOSED", "TRAILING_UPDATED"):
+                    write_system_log(db, "INFO", "auto_trader", f"Position {open_pos.trading_symbol}: {tick_res['action']}", metadata=tick_res)
+                    db.commit()
+                demo_result = {"decision": _state["last_decision"], "executed": tick_res["action"] == "CLOSED", "detail": tick_res}
 
         # 2. Evaluate enabled strategies using verified OHLC candles + verified Upstox option quotes.
         enabled_codes = {s.code for s in db.query(Strategy).filter(Strategy.is_enabled.is_(True)).all()}
@@ -282,50 +284,97 @@ def run_single_auto_cycle(
 
         any_feed_ok = False
         rejected_this_cycle = False
-        for sym in ("NIFTY", "BANKNIFTY", "SENSEX"):
-            try:
-                df = fetch_fn(sym)
-                chain = chain_fn(sym)
-            except Exception as exc:
-                _state["last_error"] = f"{sym}: {type(exc).__name__}: {exc}"
-                _state["last_data_status"] = "DISCONNECTED"
-                write_system_log(db, "ERROR", "auto_trader", f"Upstox feed error for {sym}: {type(exc).__name__}: {exc}")
-                db.commit()
-                continue
-            if len(df) < 55 or not chain.get("rows"):
-                continue
-
-            any_feed_ok = True
-            latest_ts = int(df["timestamp"].iloc[-1])
-            _state["last_bar_age_seconds"] = max(0, int(now_utc.timestamp()) - latest_ts)
-            _state["last_data_status"] = chain.get("status", "DELAYED")
-            pcr_oi = chain.get("pcr_oi")
-
-            for strat in strat_instances:
-                sig = strat.evaluate(df, {"vix": vix_val or 0.0, "pcr_oi": pcr_oi or 0.0})
-                if sig.action not in ("BUY CALL", "BUY PUT"):
+        if demo_result is None:
+            for sym in ("NIFTY", "BANKNIFTY", "SENSEX"):
+                try:
+                    df = fetch_fn(sym)
+                    chain = chain_fn(sym)
+                except Exception as exc:
+                    _state["last_error"] = f"{sym}: {type(exc).__name__}: {exc}"
+                    _state["last_data_status"] = "DISCONNECTED"
+                    write_system_log(db, "ERROR", "auto_trader", f"Upstox feed error for {sym}: {type(exc).__name__}: {exc}")
+                    db.commit()
                     continue
-                opt_type = "CE" if sig.action == "BUY CALL" else "PE"
-                leg = _find_verified_atm_leg(chain, opt_type)
-                if not leg:
-                    _record_rejection(
+                if len(df) < 55 or not chain.get("rows"):
+                    continue
+
+                any_feed_ok = True
+                latest_ts = int(df["timestamp"].iloc[-1])
+                _state["last_bar_age_seconds"] = max(0, int(now_utc.timestamp()) - latest_ts)
+                _state["last_data_status"] = chain.get("status", "DELAYED")
+                pcr_oi = chain.get("pcr_oi")
+
+                for strat in strat_instances:
+                    sig = strat.evaluate(df, {"vix": vix_val or 0.0, "pcr_oi": pcr_oi or 0.0})
+                    if sig.action not in ("BUY CALL", "BUY PUT"):
+                        continue
+                    opt_type = "CE" if sig.action == "BUY CALL" else "PE"
+                    leg = _find_verified_atm_leg(chain, opt_type)
+                    if not leg:
+                        _record_rejection(
+                            db,
+                            now_ist=now_ist,
+                            symbol=sym,
+                            strategy_code=strat.code,
+                            option_type=opt_type,
+                            strike=float(chain.get("atm_strike") or 0),
+                            bar_ts=latest_ts,
+                            planned_loss_inr=None,
+                            max_risk_inr=risk["max_risk_per_trade_inr"],
+                            reasons=["NO_VERIFIED_OPTION_QUOTE"],
+                            reason_text="NO VERIFIED OPTION DATA – NO TRADE (missing LTP/bid/ask/OI).",
+                        )
+                        rejected_this_cycle = True
+                        continue
+
+                    exp_chk = validate_expiry_date(str(leg["expiry_date"] or ""), as_of=now_ist.date())
+                    if not exp_chk["valid"]:
+                        _record_rejection(
+                            db,
+                            now_ist=now_ist,
+                            symbol=sym,
+                            strategy_code=strat.code,
+                            option_type=opt_type,
+                            strike=leg["strike"],
+                            bar_ts=latest_ts,
+                            planned_loss_inr=None,
+                            max_risk_inr=risk["max_risk_per_trade_inr"],
+                            reasons=[exp_chk["reason"]],
+                            reason_text=f"Expired/invalid expiry: {leg['expiry_date']}",
+                        )
+                        rejected_this_cycle = True
+                        continue
+
+                    entry_p = leg["ltp"]
+                    sl_p = round(entry_p * 0.92, 2)
+                    tp_p = round(entry_p * 1.24, 2)
+                    res = execute_demo_order(
                         db,
-                        now_ist=now_ist,
                         symbol=sym,
-                        strategy_code=strat.code,
                         option_type=opt_type,
-                        strike=float(chain.get("atm_strike") or 0),
-                        bar_ts=latest_ts,
-                        planned_loss_inr=None,
-                        max_risk_inr=risk["max_risk_per_trade_inr"],
-                        reasons=["NO_VERIFIED_OPTION_QUOTE"],
-                        reason_text="NO VERIFIED OPTION DATA – NO TRADE (missing LTP/bid/ask/OI).",
+                        strike=leg["strike"],
+                        expiry_date=str(leg["expiry_date"]),
+                        entry_price=entry_p,
+                        stop_loss_price=sl_p,
+                        target_price=tp_p,
+                        bid=leg["bid"],
+                        ask=leg["ask"],
+                        strategy_code=strat.code,
+                        market_data_source=chain.get("data_provider", "UPSTOX_V2_REST"),
+                        now_utc=now_utc,
                     )
-                    rejected_this_cycle = True
-                    continue
+                    if res.get("accepted"):
+                        write_system_log(db, "INFO", "auto_trader", f"ENTERED {res['trading_symbol']} via {strat.code} [VERIFIED_UPSTOX_QUOTE]", metadata=res)
+                        db.commit()
+                        _state["last_decision"] = f"ENTERED:{res['trading_symbol']}"
+                        _state["last_successful_cycle_ist"] = now_ist.isoformat()
+                        _state["consecutive_errors"] = 0
+                        demo_result = {"decision": "ENTERED", "executed": True, "strategy": strat.code, "result": res}
+                        break
 
-                exp_chk = validate_expiry_date(str(leg["expiry_date"] or ""), as_of=now_ist.date())
-                if not exp_chk["valid"]:
+                    rejected_this_cycle = True
+                    sizing = res.get("sizing") or {}
+                    reasons = res.get("rejection_reasons") or [res.get("status", "REJECTED")]
                     _record_rejection(
                         db,
                         now_ist=now_ist,
@@ -334,64 +383,108 @@ def run_single_auto_cycle(
                         option_type=opt_type,
                         strike=leg["strike"],
                         bar_ts=latest_ts,
-                        planned_loss_inr=None,
+                        planned_loss_inr=sizing.get("planned_loss_inr"),
                         max_risk_inr=risk["max_risk_per_trade_inr"],
-                        reasons=[exp_chk["reason"]],
-                        reason_text=f"Expired/invalid expiry: {leg['expiry_date']}",
+                        reasons=reasons,
+                        reason_text=str(sizing.get("reason") or res.get("error") or ""),
                     )
-                    rejected_this_cycle = True
-                    continue
+                    _state["last_decision"] = f"REJECTED:{sym}:{','.join(reasons)}"
+                if demo_result is not None:
+                    break
 
-                entry_p = leg["ltp"]
-                sl_p = round(entry_p * 0.92, 2)
-                tp_p = round(entry_p * 1.24, 2)
-                res = execute_demo_order(
-                    db,
-                    symbol=sym,
-                    option_type=opt_type,
-                    strike=leg["strike"],
-                    expiry_date=str(leg["expiry_date"]),
-                    entry_price=entry_p,
-                    stop_loss_price=sl_p,
-                    target_price=tp_p,
-                    bid=leg["bid"],
-                    ask=leg["ask"],
-                    strategy_code=strat.code,
-                    market_data_source=chain.get("data_provider", "UPSTOX_V2_REST"),
-                    now_utc=now_utc,
-                )
-                if res.get("accepted"):
-                    write_system_log(db, "INFO", "auto_trader", f"ENTERED {res['trading_symbol']} via {strat.code} [VERIFIED_UPSTOX_QUOTE]", metadata=res)
-                    db.commit()
-                    _state["last_decision"] = f"ENTERED:{res['trading_symbol']}"
-                    _state["last_successful_cycle_ist"] = now_ist.isoformat()
-                    _state["consecutive_errors"] = 0
-                    return {"decision": "ENTERED", "executed": True, "strategy": strat.code, "result": res}
+        # 3. Isolated SIGNAL-BASED UNLIMITED PAPER_RESEARCH cycle (strictly uses verified option chain quotes — NO Black-Scholes proxy!).
+        research_result: dict[str, Any] | None = None
+        try:
+            open_res_pos = db.query(Position).filter(Position.mode == RESEARCH_MODE_NAME, Position.status == "OPEN").first()
+            if open_res_pos:
+                inst_r = db.query(Instrument).filter(Instrument.id == open_res_pos.instrument_id).first()
+                sym_r = inst_r.symbol if inst_r else "NIFTY"
+                chain_r = chain_fn(sym_r)
+                q_r = _find_verified_contract_quote(chain_r, open_res_pos.strike, open_res_pos.option_type)
+                if q_r:
+                    df_r = fetch_fn(sym_r)
+                    closes = df_r["close"].tail(3).tolist() if not df_r.empty else []
+                    trend_rev = len(closes) == 3 and (
+                        (open_res_pos.option_type == "CE" and closes[-1] < closes[-2] < closes[-3])
+                        or (open_res_pos.option_type == "PE" and closes[-1] > closes[-2] > closes[-3])
+                    )
+                    research_result = tick_research_position(
+                        db,
+                        open_res_pos.id,
+                        q_r["ltp"],
+                        trend_reversed=trend_rev,
+                        exit_method=DEFAULT_EXIT_METHOD,
+                        data_source_label=chain_r.get("data_provider", "UPSTOX_V2_REST"),
+                        now_utc=now_utc,
+                    )
+            else:
+                for sym_r in ("NIFTY", "BANKNIFTY", "SENSEX"):
+                    try:
+                        df_r = fetch_fn(sym_r)
+                        chain_r = chain_fn(sym_r)
+                    except Exception:
+                        continue
+                    if len(df_r) < 55 or not chain_r.get("rows"):
+                        continue
+                    any_feed_ok = True
+                    latest_ts_r = int(df_r["timestamp"].iloc[-1])
+                    for strat_r in strat_instances:
+                        sig_r = strat_r.evaluate(df_r, {"vix": vix_val or 0.0, "pcr_oi": chain_r.get("pcr_oi") or 0.0})
+                        if sig_r.action not in ("BUY CALL", "BUY PUT"):
+                            continue
+                        opt_r = "CE" if sig_r.action == "BUY CALL" else "PE"
+                        leg_r = _find_verified_atm_leg(chain_r, opt_r)
+                        if not leg_r:
+                            continue
+                        exp_r = validate_expiry_date(str(leg_r["expiry_date"] or ""), as_of=now_ist.date())
+                        if not exp_r["valid"]:
+                            continue
+                        ep_r = leg_r["ltp"]
+                        sl_r = round(ep_r * 0.90, 2)
+                        rr = submit_research_entry(
+                            db,
+                            symbol=sym_r,
+                            option_type=opt_r,
+                            strike=leg_r["strike"],
+                            expiry_date=str(leg_r["expiry_date"]),
+                            entry_price=ep_r,
+                            technical_stop_loss=sl_r,
+                            bid=leg_r["bid"],
+                            ask=leg_r["ask"],
+                            volume=leg_r["volume"],
+                            open_interest=leg_r["oi"],
+                            strategy_code=strat_r.code,
+                            exit_method=DEFAULT_EXIT_METHOD,
+                            data_source_label=chain_r.get("data_provider", "UPSTOX_V2_REST"),
+                            signal_bar_ts=latest_ts_r,
+                            now_utc=now_utc,
+                        )
+                        if rr.get("accepted"):
+                            research_result = rr
+                            break
+                    if research_result is not None:
+                        break
+        except Exception as exc_r:
+            logger.exception("Isolated PAPER_RESEARCH cycle error: %s", exc_r)
 
-                rejected_this_cycle = True
-                sizing = res.get("sizing") or {}
-                reasons = res.get("rejection_reasons") or [res.get("status", "REJECTED")]
-                _record_rejection(
-                    db,
-                    now_ist=now_ist,
-                    symbol=sym,
-                    strategy_code=strat.code,
-                    option_type=opt_type,
-                    strike=leg["strike"],
-                    bar_ts=latest_ts,
-                    planned_loss_inr=sizing.get("planned_loss_inr"),
-                    max_risk_inr=risk["max_risk_per_trade_inr"],
-                    reasons=reasons,
-                    reason_text=str(sizing.get("reason") or res.get("error") or ""),
-                )
-                _state["last_decision"] = f"REJECTED:{sym}:{','.join(reasons)}"
+        if demo_result is not None:
+            if research_result is not None:
+                demo_result["paper_research"] = research_result
+            return demo_result
 
         if any_feed_ok:
             _state["last_successful_cycle_ist"] = now_ist.isoformat()
             _state["consecutive_errors"] = 0
-            if not rejected_this_cycle:
+            if research_result and research_result.get("accepted") and not rejected_this_cycle:
+                _state["last_decision"] = f"RESEARCH_ENTERED:{research_result['trading_symbol']}"
+            elif not rejected_this_cycle:
                 _state["last_decision"] = "NO_SIGNAL"
-            return {"decision": _state["last_decision"], "executed": False}
+            return {
+                "decision": _state["last_decision"],
+                "executed": False,
+                "research_executed": bool(research_result and research_result.get("accepted")),
+                "paper_research": research_result,
+            }
 
         _state["last_decision"] = "NO VERIFIED OPTION DATA – NO TRADE"
         return {"decision": "NO VERIFIED OPTION DATA – NO TRADE", "executed": False}

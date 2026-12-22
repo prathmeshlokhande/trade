@@ -1,9 +1,14 @@
-"""Comprehensive automated tests for isolated UNRESTRICTED PAPER_RESEARCH mode & dynamic exit engine."""
+"""Comprehensive automated tests for SIGNAL-BASED UNLIMITED PAPER_RESEARCH mode & dynamic exits."""
 
 from datetime import datetime, timezone
+import pandas as pd
 import pytest
+from sqlalchemy.orm import sessionmaker
 
 from backend.app.db.models import CapitalLedger, Instrument, Position, Trade
+from backend.app.db.seed import seed_database
+import backend.app.engines.auto_trader_loop as loop_mod
+from backend.app.engines.auto_trader_loop import run_single_auto_cycle
 from backend.app.engines.dynamic_exits import EXIT_METHODS, compare_dynamic_exit_methods, compute_next_trailing_stop, evaluate_dynamic_exit
 from backend.app.engines.paper_research import (
     assert_not_live,
@@ -18,7 +23,6 @@ def test_paper_research_cannot_place_live_orders_or_reuse_settings(client, db_se
     with pytest.raises(PermissionError):
         assert_not_live("LIVE")
 
-    # Direct API attempt with requested_mode="LIVE" returns HTTP 403!
     res = client.post(
         "/api/v1/paper-research/enter",
         json={
@@ -34,142 +38,200 @@ def test_paper_research_cannot_place_live_orders_or_reuse_settings(client, db_se
         },
     )
     assert res.status_code == 403
-    assert get_research_config()["live_trading_enabled"] is False
+    cfg = get_research_config()
+    assert cfg["live_trading_enabled"] is False
+    assert cfg["max_trades_per_day"] is None
+    assert cfg["signal_based_unlimited"] is True
     assert client.get("/api/v1/system/health").json()["live_trading_enabled"] is False
 
 
-def test_no_250_risk_or_500_daily_loss_rejection_and_5_trades_boundary(db_session):
+def test_unlimited_sequential_trades_over_five_and_duplicate_candle_protection(db_session):
     inst = db_session.query(Instrument).filter(Instrument.symbol == "SENSEX").first()
     inst.lot_size = 20
     db_session.commit()
 
     morning = datetime(2026, 12, 23, 4, 30, 0, tzinfo=timezone.utc)  # 10:00 IST
-    eod = datetime(2026, 12, 23, 9, 46, 0, tzinfo=timezone.utc)  # 15:16 IST
+    base_bar = int(morning.timestamp())
 
-    # Each trade has ~INR 1,000+ planned loss (> INR 250 conservative cap!) -> MUST BE ALLOWED in PAPER_RESEARCH!
-    for i in range(5):
+    # Take 7 SEQUENTIAL trades in the same day (> old 5/day cap!) with large planned risk (> INR 250).
+    for i in range(7):
+        bar_ts = base_bar + i * 300  # Distinct fresh candle for each trade
         entry = submit_research_entry(
             db_session,
             symbol="SENSEX",
             option_type="CE" if i % 2 == 0 else "PE",
             strike=84000,
             expiry_date="2026-12-31",
-            entry_price=500.0,
-            technical_stop_loss=440.0,  # INR 1,200 risk >> INR 250!
-            bid=499.5,
-            ask=500.5,
+            entry_price=400.0,
+            technical_stop_loss=340.0,  # INR 1,200 risk >> INR 250 conservative cap
+            bid=399.5,
+            ask=400.5,
             strategy_code="ORB",
-            idempotency_key=f"PRES-BOUND-{i}",
+            signal_bar_ts=bar_ts,
             now_utc=morning,
         )
         assert entry["accepted"] is True, entry
 
-        # Duplicate idempotency key returns duplicate=True (no extra order!)
+        # Duplicate signal on SAME candle MUST be rejected!
         dup = submit_research_entry(
             db_session,
             symbol="SENSEX",
-            option_type="CE",
+            option_type="CE" if i % 2 == 0 else "PE",
             strike=84000,
             expiry_date="2026-12-31",
-            entry_price=500.0,
-            technical_stop_loss=440.0,
-            bid=499.5,
-            ask=500.5,
-            idempotency_key=f"PRES-BOUND-{i}",
+            entry_price=400.0,
+            technical_stop_loss=340.0,
+            bid=399.5,
+            ask=400.5,
+            strategy_code="ORB",
+            signal_bar_ts=bar_ts,
             now_utc=morning,
         )
-        assert dup["accepted"] is True and dup["duplicate"] is True
+        assert dup["accepted"] is False and dup["duplicate"] is True
+        assert "DUPLICATE_SIGNAL_SAME_CANDLE" in dup["rejection_reasons"]
 
-        # Second simultaneous position MUST be blocked
+        # Second simultaneous position MUST still be blocked while open
         sim = submit_research_entry(
             db_session,
             symbol="SENSEX",
             option_type="CE",
             strike=84100,
             expiry_date="2026-12-31",
-            entry_price=500.0,
-            technical_stop_loss=440.0,
-            bid=499.5,
-            ask=500.5,
+            entry_price=400.0,
+            technical_stop_loss=340.0,
+            bid=399.5,
+            ask=400.5,
+            signal_bar_ts=bar_ts + 60,
             now_utc=morning,
         )
         assert not sim["accepted"] and "MAX_SIMULTANEOUS_POSITIONS" in sim["rejection_reasons"]
 
-        # Trigger heavy loss (> INR 500 daily loss!) on trade 0, 1, 2 to verify NO daily loss cap rejection!
-        closed = tick_research_position(db_session, entry["position_id"], 430.0, now_utc=morning if i < 4 else eod)
+        # Alternate wins & losses; trailing stop never moves below initial stop (340.0)
+        if i % 2 == 0:
+            tk_up = tick_research_position(db_session, entry["position_id"], 460.0, now_utc=morning)
+            assert tk_up["trailing_stop"] >= 340.0
+            # Close below trailed stop (simulating reversal exit locking in profit)
+            closed = tick_research_position(db_session, entry["position_id"], tk_up["trailing_stop"] - 1.0, now_utc=morning)
+        else:
+            closed = tick_research_position(db_session, entry["position_id"], 330.0, now_utc=morning)
         assert closed["action"] == "CLOSED"
 
-    # 6th trade same day MUST be blocked by MAX_TRADES_PER_DAY_5!
-    sixth = submit_research_entry(
+    # Reject trade that exceeds available virtual capital (no negative cash!)
+    too_big = submit_research_entry(
         db_session,
         symbol="SENSEX",
         option_type="CE",
         strike=84000,
         expiry_date="2026-12-31",
-        entry_price=500.0,
-        technical_stop_loss=440.0,
-        bid=499.5,
-        ask=500.5,
+        entry_price=5000.0,  # 5000 * 20 = INR 1,00,000 >> 25,000
+        technical_stop_loss=4500.0,
+        bid=4999.0,
+        ask=5001.0,
+        signal_bar_ts=base_bar + 9999,
         now_utc=morning,
     )
-    assert not sixth["accepted"] and "MAX_TRADES_PER_DAY_5" in sixth["rejection_reasons"]
+    assert not too_big["accepted"] and "INSUFFICIENT_VIRTUAL_CAPITAL" in too_big["rejection_reasons"]
+
+    dash = get_research_dashboard(db_session)
+    assert dash["metrics"]["total_trades"] == 7
+    assert dash["metrics"]["current_capital"] >= 0.0
+    assert dash["metrics"]["avg_net_per_trade"] is not None
+    assert dash["metrics"]["worst_case_loss_exposure"] >= 0.0
+    assert dash["config"]["max_trades_per_day"] is None
 
     # Conservative PAPER ledger MUST remain completely isolated & untouched!
     paper_rows = db_session.query(CapitalLedger).filter(CapitalLedger.mode == "PAPER").all()
     assert len(paper_rows) == 1 and paper_rows[0].balance_after == 25000.0
-    assert db_session.query(Trade).filter(Trade.mode == "PAPER_RESEARCH").count() == 5
 
 
-def test_dynamic_trailing_stops_monotonic_and_run_past_fixed_target():
+def test_zero_trades_when_no_qualifying_signals_and_auto_eod_exit(test_db_engine, monkeypatch):
+    Session = sessionmaker(bind=test_db_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    s = Session()
+    seed_database(s)
+    inst = s.query(Instrument).filter(Instrument.symbol == "NIFTY").first()
+    inst.lot_size = 75
+    s.commit()
+    s.close()
+    monkeypatch.setattr(loop_mod, "SessionLocal", Session)
+
+    # Flat bars => zero qualifying signals => zero trades taken!
+    start_ts = int(datetime(2026, 12, 21, 3, 45, tzinfo=timezone.utc).timestamp())
+    flat_df = pd.DataFrame(
+        [{"timestamp": start_ts + i * 300, "open": 24000.0, "high": 24001.0, "low": 23999.0, "close": 24000.0, "volume": 10000} for i in range(60)]
+    )
+    chain = {
+        "status": "VERIFIED LIVE",
+        "data_provider": "UPSTOX_V2_REST",
+        "atm_strike": 24000.0,
+        "expiry_date": "2026-12-24",
+        "pcr_oi": 1.0,
+        "rows": [{"strike": 24000.0, "expiry_date": "2026-12-24", "is_atm": True, "ce": {"ltp": 120.0, "bid": 119.5, "ask": 120.5, "volume": 50000, "oi": 150000}, "pe": {"ltp": 120.0, "bid": 119.5, "ask": 120.5, "volume": 50000, "oi": 150000}}],
+    }
+    morning = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
+    res_flat = run_single_auto_cycle(
+        force_market_open=True,
+        candle_fetcher=lambda _t: flat_df,
+        option_chain_fetcher=lambda _t: chain,
+        vix_fetcher=lambda: 13.5,
+        now_utc_override=morning,
+    )
+    assert res_flat["executed"] is False
+    s = Session()
+    assert s.query(Trade).filter(Trade.mode == "PAPER_RESEARCH").count() == 0
+
+    # Breakout => PAPER_RESEARCH opens, then 15:16 IST auto EOD closes!
+    bo_df = flat_df.copy()
+    bo_df.loc[59, ["open", "high", "low", "close"]] = [24000.0, 24250.0, 23998.0, 24240.0]
+    s.close()
+    res_bo = run_single_auto_cycle(
+        force_market_open=True,
+        candle_fetcher=lambda _t: bo_df,
+        option_chain_fetcher=lambda _t: chain,
+        vix_fetcher=lambda: 13.5,
+        now_utc_override=morning,
+    )
+    assert res_bo["paper_research"]["accepted"] is True
+
+    eod = datetime(2026, 12, 21, 9, 46, tzinfo=timezone.utc)  # 15:16 IST
+    run_single_auto_cycle(
+        force_market_open=True,
+        candle_fetcher=lambda _t: bo_df,
+        option_chain_fetcher=lambda _t: chain,
+        vix_fetcher=lambda: 13.5,
+        now_utc_override=eod,
+    )
+    s = Session()
+    assert s.query(Position).filter(Position.mode == "PAPER_RESEARCH", Position.status == "OPEN").count() == 0
+    assert s.query(Trade).filter(Trade.mode == "PAPER_RESEARCH").count() == 1
+    s.close()
+
+
+def test_dynamic_trailing_stops_monotonic_and_exit_comparison():
     for method in EXIT_METHODS:
         sl = compute_next_trailing_stop(
-            method=method,
-            entry_price=100.0,
-            initial_stop=90.0,
-            current_stop=90.0,
-            current_price=135.0,
-            peak_price=140.0,
-            atr_option=6.0,
-            swing_low=122.0,
-            breakeven_cushion_pts=2.0,
+            method=method, entry_price=100.0, initial_stop=90.0, current_stop=90.0,
+            current_price=135.0, peak_price=140.0, atr_option=6.0, swing_low=122.0, breakeven_cushion_pts=2.0,
         )
-        assert sl >= 90.0  # Never loosens below initial SL
-        # On pullback from peak 140 -> 130, SL must NEVER drop below previous SL!
+        assert sl >= 90.0
         sl2 = compute_next_trailing_stop(
-            method=method,
-            entry_price=100.0,
-            initial_stop=90.0,
-            current_stop=sl,
-            current_price=125.0,
-            peak_price=140.0,
-            atr_option=6.0,
-            swing_low=115.0,
-            breakeven_cushion_pts=2.0,
+            method=method, entry_price=100.0, initial_stop=90.0, current_stop=sl,
+            current_price=125.0, peak_price=140.0, atr_option=6.0, swing_low=115.0, breakeven_cushion_pts=2.0,
         )
         assert sl2 >= sl
 
-    # Trend reversal exit triggers cleanly in TREND_REVERSAL mode
     rev = evaluate_dynamic_exit(
-        method="TREND_REVERSAL",
-        entry_price=100.0,
-        initial_stop=90.0,
-        current_stop=90.0,
-        current_price=130.0,
-        peak_price=138.0,
-        atr_option=5.0,
-        trend_reversed=True,
+        method="TREND_REVERSAL", entry_price=100.0, initial_stop=90.0, current_stop=90.0,
+        current_price=130.0, peak_price=138.0, atr_option=5.0, trend_reversed=True,
     )
     assert rev["action"] == "EXIT" and rev["exit_reason"] == "TREND_REVERSAL_EXIT"
 
-    # Compare all 5 dynamic exit methods on identical paths
     paths = [
         {"prices": [100, 108, 118, 130, 145, 138, 130], "initial_stop": 92, "quantity": 25, "atr_option": 5.0, "reversal_bars": [5]},
         {"prices": [100, 96, 91, 90, 94], "initial_stop": 92, "quantity": 25, "atr_option": 4.0, "reversal_bars": []},
         {"prices": [100, 110, 125, 140, 155, 160], "initial_stop": 92, "quantity": 25, "atr_option": 5.0, "reversal_bars": []},
     ]
     ranking = compare_dynamic_exit_methods(entry_paths=paths, initial_capital=25000.0)
-    assert len(ranking) == 5
-    assert ranking[0]["oos_net_profit"] >= ranking[-1]["oos_net_profit"]
+    assert len(ranking) == 5 and ranking[0]["oos_net_profit"] >= ranking[-1]["oos_net_profit"]
 
 
 def test_research_dashboard_and_exit_comparison_api(client):
@@ -178,7 +240,8 @@ def test_research_dashboard_and_exit_comparison_api(client):
     assert d.json()["config"]["mode"] == "PAPER_RESEARCH"
     assert d.json()["config"]["max_risk_per_trade_inr"] is None
     assert d.json()["config"]["max_daily_loss_inr"] is None
-    assert d.json()["config"]["max_trades_per_day"] == 5
+    assert d.json()["config"]["max_trades_per_day"] is None
+    assert d.json()["config"]["signal_based_unlimited"] is True
 
     c = client.get("/api/v1/paper-research/exit-comparison")
     assert c.status_code == 200

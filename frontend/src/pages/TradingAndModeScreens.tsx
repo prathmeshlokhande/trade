@@ -231,20 +231,27 @@ export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onMo
   const rejections = (autoStatus?.recent_rejections as Array<Record<string, unknown>>) ?? [];
   const rm = (research?.metrics as Record<string, unknown>) ?? {};
   const rStrats = Object.entries((research?.strategy_performance as Record<string, Record<string, unknown>>) ?? {});
+  const rData = (research?.data_integrity as Record<string, unknown>) ?? {};
 
   return (
     <div className="space-y-4">
       <Panel
         title="UNRESTRICTED PAPER RESEARCH MODE"
-        subtitle="Isolated ₹25,000 ledger • Max Risk/Trade: DISABLED • Max Daily Loss: DISABLED • Max 5 trades/day • Dynamic Exits • 15:15 IST EOD • LIVE LOCKED OFF"
-        right={<Badge variant="simulated">UNRESTRICTED PAPER RESEARCH</Badge>}
+        subtitle="Isolated ₹25,000 ledger • Max Risk/Trade: DISABLED • Max Daily Loss: DISABLED • Trades/Day: UNLIMITED (Signal-Based) • 1 Open Max • Dynamic Exits • 15:15 IST EOD • LIVE LOCKED OFF"
+        right={
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="warn">{String(rData.status ?? "DATA UNAVAILABLE")}</Badge>
+            <Badge variant="simulated">UNRESTRICTED PAPER RESEARCH</Badge>
+          </div>
+        }
       >
-        <div className="grid grid-cols-2 gap-2.5 text-xs md:grid-cols-5">
+        <div className="grid grid-cols-2 gap-2.5 text-xs md:grid-cols-6">
           <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Initial / Current</div><div className="mt-1 font-semibold">₹{Number(rm.initial_capital ?? 25000).toLocaleString("en-IN")} / <span className="text-sky-300">₹{Number(rm.current_capital ?? 25000).toLocaleString("en-IN")}</span></div></div>
-          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Trades / Open</div><div className="mt-1 font-semibold">{String(rm.total_trades ?? 0)} / {String(rm.open_positions ?? 0)}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Today / Total / Open</div><div className="mt-1 font-semibold">{String(rm.trades_today ?? 0)} / {String(rm.total_trades ?? 0)} / {String(rm.open_positions ?? 0)}</div><div className="text-[10px] text-emerald-400">Cap: UNLIMITED</div></div>
           <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Gross Profit / Loss</div><div className="mt-1 font-semibold"><span className="text-emerald-400">₹{Number(rm.gross_profit ?? 0).toFixed(2)}</span> / <span className="text-rose-400">₹{Number(rm.gross_loss ?? 0).toFixed(2)}</span></div></div>
           <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Net Profit / Charges</div><div className="mt-1 font-semibold"><span className={Number(rm.net_profit ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}>₹{Number(rm.net_profit ?? 0).toFixed(2)}</span> / ₹{Number(rm.total_charges_and_slippage ?? 0).toFixed(2)}</div></div>
-          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">MaxWin / DD / WR / PF</div><div className="mt-1 font-semibold">₹{Number(rm.max_profit_trade ?? 0).toFixed(0)} / {String(rm.max_drawdown_pct ?? "N/A")}% / {String(rm.win_rate_pct ?? "N/A")}% / {String(rm.profit_factor ?? "N/A")}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Avg Win / Loss / Net</div><div className="mt-1 font-semibold">{rm.avg_profit_per_trade !== null && rm.avg_profit_per_trade !== undefined ? `₹${Number(rm.avg_profit_per_trade).toFixed(0)}` : "N/A"} / {rm.avg_loss_per_trade !== null && rm.avg_loss_per_trade !== undefined ? `₹${Number(rm.avg_loss_per_trade).toFixed(0)}` : "N/A"} / {rm.avg_net_per_trade !== null && rm.avg_net_per_trade !== undefined ? `₹${Number(rm.avg_net_per_trade).toFixed(0)}` : "N/A"}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">DD / Exp / WR / PF</div><div className="mt-1 font-semibold">{String(rm.max_drawdown_pct ?? "N/A")}% / ₹{Number(rm.worst_case_loss_exposure ?? 0).toFixed(0)} / {String(rm.win_rate_pct ?? "N/A")}% / {String(rm.profit_factor ?? "N/A")}</div></div>
         </div>
         {rStrats.length > 0 && (
           <div className="mt-3 overflow-x-auto">

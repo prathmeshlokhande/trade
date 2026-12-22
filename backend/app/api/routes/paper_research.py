@@ -35,6 +35,7 @@ class ResearchEntryRequest(BaseModel):
     strategy_code: str = Field(default="ORB")
     exit_method: str = Field(default=DEFAULT_EXIT_METHOD)
     idempotency_key: str | None = None
+    signal_bar_ts: int | None = None
     requested_mode: str = Field(default=MODE_NAME)
 
 

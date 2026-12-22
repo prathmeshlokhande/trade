@@ -30,7 +30,7 @@ from backend.app.services.risk_service import get_setting
 
 MODE_NAME = "PAPER_RESEARCH"
 INITIAL_CAPITAL = 25000.0
-MAX_TRADES_PER_DAY = 5
+MAX_TRADES_PER_DAY: int | None = None  # SIGNAL-BASED UNLIMITED (no arbitrary daily cap)
 MAX_SIMULTANEOUS_POSITIONS = 1
 DEFAULT_EXIT_METHOD = "HYBRID_TRAILING"
 
@@ -47,7 +47,9 @@ def get_research_config() -> dict:
         "initial_virtual_capital_inr": INITIAL_CAPITAL,
         "max_risk_per_trade_inr": None,  # DISABLED
         "max_daily_loss_inr": None,  # DISABLED
-        "max_trades_per_day": MAX_TRADES_PER_DAY,
+        "max_trades_per_day": MAX_TRADES_PER_DAY,  # None => UNLIMITED signal-based
+        "signal_based_unlimited": True,
+        "duplicate_candle_protection": True,
         "max_simultaneous_positions": MAX_SIMULTANEOUS_POSITIONS,
         "instruments": ["NIFTY", "BANKNIFTY", "SENSEX"],
         "options_buying_only": True,
@@ -110,21 +112,34 @@ def submit_research_entry(
     exit_method: str = DEFAULT_EXIT_METHOD,
     data_source_label: str = "SIMULATED_OPTION_PROXY",
     idempotency_key: str | None = None,
+    signal_bar_ts: int | None = None,
     requested_mode: str = MODE_NAME,
     now_utc: datetime | None = None,
 ) -> dict:
     """Open an isolated PAPER_RESEARCH CE/PE position.
 
-    Does NOT reject signals because planned loss > INR 250 or daily loss > INR 500.
+    - NO fixed per-trade risk cap, NO fixed daily loss cap, NO fixed daily trade-count cap.
+    - Blocks duplicate signals on the SAME candle via persistent Order.idempotency_key.
+    - Allows fresh entries immediately after the previous position closes.
     """
     assert_not_live(requested_mode)
     now = now_utc or datetime.now(timezone.utc)
 
-    # 1. Duplicate idempotency check FIRST.
-    if idempotency_key:
-        existing = db.query(Order).filter(Order.idempotency_key == idempotency_key).first()
+    # 1. Persistent duplicate-signal / repeated-entry protection (per candle or explicit key).
+    derived_key = idempotency_key
+    if not derived_key and signal_bar_ts is not None:
+        derived_key = f"PRES-BAR-{symbol.upper()}-{strategy_code.upper()}-{option_type.upper()}-{int(signal_bar_ts)}"
+    if derived_key:
+        existing = db.query(Order).filter(Order.idempotency_key == derived_key).first()
         if existing:
-            return {"accepted": True, "duplicate": True, "order_id": existing.id, "status": existing.status}
+            return {
+                "accepted": False,
+                "duplicate": True,
+                "decision": "DUPLICATE_SIGNAL_REJECTED",
+                "rejection_reasons": ["DUPLICATE_SIGNAL_SAME_CANDLE"],
+                "order_id": existing.id,
+                "status": existing.status,
+            }
 
     reasons: list[str] = []
     if bool(get_setting(db, "kill_switch_active", False)):
@@ -155,13 +170,10 @@ def submit_research_entry(
     if open_count >= MAX_SIMULTANEOUS_POSITIONS:
         reasons.append("MAX_SIMULTANEOUS_POSITIONS")
 
-    if _trades_today(db, now) >= MAX_TRADES_PER_DAY:
-        reasons.append("MAX_TRADES_PER_DAY_5")
-
     available = _ensure_research_ledger(db)
     qty = inst.lot_size
     deployed_capital = round(entry_price * qty, 2)
-    if deployed_capital > available:
+    if available <= 0 or deployed_capital > available:
         reasons.append("INSUFFICIENT_VIRTUAL_CAPITAL")
 
     if reasons:
@@ -175,7 +187,7 @@ def submit_research_entry(
         db.commit()
         return {"accepted": False, "decision": "NO TRADE", "rejection_reasons": reasons, "deployed_capital": deployed_capital, "available_capital": available}
 
-    idem = idempotency_key or f"PRES-{uuid.uuid4().hex[:12].upper()}"
+    idem = derived_key or f"PRES-{uuid.uuid4().hex[:12].upper()}"
     trading_symbol = f"{inst.symbol} {expiry_date} {int(strike)} {option_type.upper()}"
     method = exit_method.upper() if exit_method.upper() in EXIT_METHODS else DEFAULT_EXIT_METHOD
 
@@ -295,7 +307,8 @@ def tick_research_position(
         is_eod=is_eod,
         breakeven_cushion_pts=chg_be["breakeven_points"],
     )
-    pos.trailing_stop = res["new_stop"]
+    # Never allow trailing stop to move farther away than initial stop or current stop.
+    pos.trailing_stop = max(float(pos.stop_loss), cur_stop, float(res["new_stop"]))
 
     if res["action"] == "EXIT":
         exit_price = float(res["exit_price"])
@@ -330,7 +343,7 @@ def tick_research_position(
         db.flush()
 
         prev_bal = _ensure_research_ledger(db)
-        new_bal = round(prev_bal + net, 2)
+        new_bal = round(max(0.0, prev_bal + net), 2)
         db.add(
             CapitalLedger(
                 entry_type="REALIZED_PNL",
@@ -370,9 +383,12 @@ def tick_research_position(
 
 
 def get_research_dashboard(db: Session) -> dict:
+    from backend.app.engines.upstox_market_data import feed_manager
+
     cur_bal = _ensure_research_ledger(db)
     open_positions = db.query(Position).filter(Position.mode == MODE_NAME, Position.status == "OPEN").all()
     trades = db.query(Trade).filter(Trade.mode == MODE_NAME).order_by(desc(Trade.id)).all()
+    trades_today_cnt = _trades_today(db, datetime.now(timezone.utc))
 
     gross_profit = round(sum(float(t.gross_pnl) for t in trades if t.gross_pnl > 0), 2)
     gross_loss = round(abs(sum(float(t.gross_pnl) for t in trades if t.gross_pnl < 0)), 2)
@@ -384,6 +400,12 @@ def get_research_dashboard(db: Session) -> dict:
     loss_sum = abs(sum(losses))
 
     max_profit = round(max(wins), 2) if wins else 0.0
+    worst_loss = round(min(losses), 2) if losses else 0.0
+    avg_profit = round(sum(wins) / len(wins), 2) if wins else None
+    avg_loss = round(sum(losses) / len(losses), 2) if losses else None
+    avg_net = round(net_profit / len(trades), 2) if trades else None
+    open_exposure = round(sum(float(p.deployed_capital) for p in open_positions), 2)
+
     peak = INITIAL_CAPITAL
     eq = INITIAL_CAPITAL
     max_dd = 0.0
@@ -402,11 +424,20 @@ def get_research_dashboard(db: Session) -> dict:
         row["charges"] = round(row["charges"] + float(t.total_charges), 2)
         row["net_pnl"] = round(row["net_pnl"] + float(t.net_pnl), 2)
 
+    wl = feed_manager.get_watchlist()
     return {
         "config": get_research_config(),
+        "data_integrity": {
+            "status": wl["status"],
+            "data_provider": wl["data_provider"],
+            "ws_state": wl["ws_state"],
+            "ws_connected": wl["ws_connected"],
+            "is_live_data": wl["is_live_data"],
+        },
         "metrics": {
             "initial_capital": INITIAL_CAPITAL,
             "current_capital": cur_bal,
+            "trades_today": trades_today_cnt,
             "total_trades": len(trades),
             "open_positions": len(open_positions),
             "gross_profit": gross_profit,
@@ -415,6 +446,11 @@ def get_research_dashboard(db: Session) -> dict:
             "unrealized_pnl": unrealized,
             "total_charges_and_slippage": total_charges,
             "max_profit_trade": max_profit,
+            "worst_case_loss_exposure": max(open_exposure, abs(worst_loss)),
+            "worst_loss_trade": worst_loss,
+            "avg_profit_per_trade": avg_profit,
+            "avg_loss_per_trade": avg_loss,
+            "avg_net_per_trade": avg_net,
             "max_drawdown_pct": round(max_dd, 2) if trades else None,
             "win_rate_pct": round((len(wins) / len(trades)) * 100.0, 2) if trades else None,
             "profit_factor": round(sum(wins) / loss_sum, 2) if loss_sum > 0 else None,

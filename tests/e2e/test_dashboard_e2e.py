@@ -85,7 +85,7 @@ def main() -> None:
                 if label == "Option Chain":
                     assert "NO VERIFIED OPTION DATA" in text.upper()
                 results.append({"screen": label, "passed": True})
-                if label in ("Live Market Watch", "Candlestick Charts", "Option Chain", "Backtesting", "Live Trading", "Risk Management", "Broker Configuration"):
+                if label in ("Live Market Watch", "Candlestick Charts", "Option Chain", "Paper Trading", "Backtesting", "Live Trading", "Risk Management", "Broker Configuration"):
                     safe_name = label.lower().replace(" ", "_")
                     page.screenshot(path=f"reports/e2e_screenshots/{safe_name}.png", full_page=True)
 
