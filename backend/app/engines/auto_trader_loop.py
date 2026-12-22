@@ -25,6 +25,12 @@ from backend.app.db.session import SessionLocal
 from backend.app.engines.demo_orchestrator import execute_demo_order, tick_demo_position
 from backend.app.engines.market_calendar import KOLKATA_TZ, is_market_open_ist, next_reference_expiry
 from backend.app.engines.options_analytics import black_scholes_greeks
+from backend.app.engines.paper_research import (
+    DEFAULT_EXIT_METHOD,
+    MODE_NAME as RESEARCH_MODE_NAME,
+    submit_research_entry,
+    tick_research_position,
+)
 from backend.app.engines.strategies import ALL_STRATEGIES
 from backend.app.services.audit_service import write_system_log
 from backend.app.services.risk_service import get_risk_config
@@ -37,7 +43,7 @@ TICKER_MAP = {
     "SENSEX": "^BSESN",
 }
 STRIKE_STEP_MAP = {"NIFTY": 50, "BANKNIFTY": 100, "SENSEX": 100}
-DEFAULT_RESEARCH_CODES = ("ORB", "SR_BREAKOUT", "VOL_EXPANSION")
+DEFAULT_RESEARCH_CODES = ("ORB", "SR_BREAKOUT", "VOL_EXPANSION", "TREND_FOLLOWING", "MOMENTUM", "SUPERTREND", "MACD")
 
 _recent_rejections: deque[dict[str, Any]] = deque(maxlen=40)
 _seen_rejection_bar_keys: set[tuple[str, str, int]] = set()
@@ -68,11 +74,13 @@ _state: dict[str, Any] = {
 def get_scheduler_status() -> dict[str, Any]:
     return {
         **_state,
+        "paper_research_active": True,
+        "paper_research_mode": RESEARCH_MODE_NAME,
         "recent_rejections": list(_recent_rejections),
         "market_open_ist": is_market_open_ist(),
         "timezone": "Asia/Kolkata",
         "poll_interval_seconds": get_settings().auto_paper_poll_seconds,
-        "disclaimer": "PAPER/DEMO research scheduler only. Real-money LIVE execution is hard-locked OFF.",
+        "disclaimer": "PAPER/DEMO + UNRESTRICTED PAPER_RESEARCH scheduler only. Real-money LIVE execution is hard-locked OFF.",
     }
 
 
@@ -289,6 +297,76 @@ def run_single_auto_cycle(force_market_open: bool = False, candle_fetcher=None, 
                     reason_text=str(sizing.get("reason") or res.get("error") or ""),
                 )
                 _state["last_decision"] = f"REJECTED:{sym}:{','.join(reasons)}"
+
+        # 3. Also run isolated UNRESTRICTED PAPER_RESEARCH cycle (₹25,000, no ₹250/₹500 cap, max 5 trades/day, dynamic exits).
+        try:
+            open_res_pos = db.query(Position).filter(Position.mode == RESEARCH_MODE_NAME, Position.status == "OPEN").first()
+            if open_res_pos:
+                inst_r = db.query(Instrument).filter(Instrument.id == open_res_pos.instrument_id).first()
+                sym_r = inst_r.symbol if inst_r else "NIFTY"
+                df_r = fetch_fn(TICKER_MAP.get(sym_r, "^NSEI"))
+                if not df_r.empty:
+                    spot_r = float(df_r["close"].iloc[-1])
+                    bs_r = black_scholes_greeks(spot_r, open_res_pos.strike, 5.0 / 365.0, vix_val / 100.0, option_type=open_res_pos.option_type)
+                    est_ltp_r = max(0.5, round(bs_r["price"], 2))
+                    # Detect simple momentum reversal on underlying last 3 closes.
+                    closes = df_r["close"].tail(3).tolist()
+                    trend_rev = len(closes) == 3 and (
+                        (open_res_pos.option_type == "CE" and closes[-1] < closes[-2] < closes[-3])
+                        or (open_res_pos.option_type == "PE" and closes[-1] > closes[-2] > closes[-3])
+                    )
+                    tick_research_position(
+                        db,
+                        open_res_pos.id,
+                        est_ltp_r,
+                        trend_reversed=trend_rev,
+                        exit_method=DEFAULT_EXIT_METHOD,
+                        now_utc=now_utc,
+                    )
+            else:
+                for sym_r in ("SENSEX", "NIFTY", "BANKNIFTY"):
+                    try:
+                        df_r = fetch_fn(TICKER_MAP[sym_r])
+                    except Exception:
+                        continue
+                    if len(df_r) < 55:
+                        continue
+                    spot_r = float(df_r["close"].iloc[-1])
+                    step_r = STRIKE_STEP_MAP[sym_r]
+                    atm_r = float(round(spot_r / step_r) * step_r)
+                    exp_r = next_reference_expiry(sym_r, now_ist.date())
+                    entered_r = False
+                    for strat_r in strat_instances:
+                        sig_r = strat_r.evaluate(df_r, {"vix": vix_val})
+                        if sig_r.action not in ("BUY CALL", "BUY PUT"):
+                            continue
+                        opt_r = "CE" if sig_r.action == "BUY CALL" else "PE"
+                        bs_r = black_scholes_greeks(spot_r, atm_r, 5.0 / 365.0, vix_val / 100.0, option_type=opt_r)
+                        ep_r = max(20.0, round(bs_r["price"], 2))
+                        sl_r = round(ep_r * 0.90, 2)  # Initial technical stop (never narrowed!)
+                        rr = submit_research_entry(
+                            db,
+                            symbol=sym_r,
+                            option_type=opt_r,
+                            strike=atm_r,
+                            expiry_date=exp_r,
+                            entry_price=ep_r,
+                            technical_stop_loss=sl_r,
+                            bid=round(max(0.05, ep_r - 0.25), 2),
+                            ask=round(ep_r + 0.25, 2),
+                            strategy_code=strat_r.code,
+                            exit_method=DEFAULT_EXIT_METHOD,
+                            data_source_label="SIMULATED_OPTION_PROXY",
+                            now_utc=now_utc,
+                        )
+                        if rr.get("accepted"):
+                            entered_r = True
+                            _state["last_decision"] = f"RESEARCH_ENTERED:{rr['trading_symbol']}({strat_r.code})"
+                            break
+                    if entered_r:
+                        break
+        except Exception as exc_r:
+            logger.exception("Isolated PAPER_RESEARCH cycle error: %s", exc_r)
 
         if any_feed_ok:
             _state["last_successful_cycle_ist"] = now_ist.isoformat()

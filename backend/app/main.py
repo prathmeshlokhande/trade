@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.app.api.routes import analytics, demo, engines, integrations, m11_m12, market, strategies, system, trading
+from backend.app.api.routes import analytics, demo, engines, integrations, m11_m12, market, paper_research, strategies, system, trading
 from backend.app.api.ws import router as ws_router
 from backend.app.core.config import get_settings
 from backend.app.core.logging_setup import configure_logging
@@ -74,6 +74,7 @@ def create_app() -> FastAPI:
     app.include_router(engines.router)
     app.include_router(m11_m12.router)
     app.include_router(demo.router)
+    app.include_router(paper_research.router)
     app.include_router(ws_router)
 
     dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"

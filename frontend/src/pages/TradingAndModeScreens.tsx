@@ -198,13 +198,17 @@ export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onMo
   const [msg, setMsg] = useState("");
   const [demo, setDemo] = useState<Record<string, unknown> | null>(null);
   const [autoStatus, setAutoStatus] = useState<Record<string, unknown> | null>(null);
+  const [research, setResearch] = useState<Record<string, unknown> | null>(null);
+  const [exitCmp, setExitCmp] = useState<{ data_source?: string; entries_tested?: number; rankings?: Array<Record<string, unknown>> } | null>(null);
 
   const loadDemo = () => {
     safeFetchJson<Record<string, unknown>>("/api/v1/demo/dashboard").then(setDemo).catch(() => {});
     safeFetchJson<Record<string, unknown>>("/api/v1/demo/auto-status").then(setAutoStatus).catch(() => {});
+    safeFetchJson<Record<string, unknown>>("/api/v1/paper-research/dashboard").then(setResearch).catch(() => {});
   };
   useEffect(() => {
     loadDemo();
+    safeFetchJson<{ data_source?: string; entries_tested?: number; rankings?: Array<Record<string, unknown>> }>("/api/v1/paper-research/exit-comparison").then(setExitCmp).catch(() => {});
     const t = window.setInterval(loadDemo, 15000);
     return () => window.clearInterval(t);
   }, []);
@@ -225,9 +229,59 @@ export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onMo
   const positions = (demo?.active_positions as Array<Record<string, unknown>>) ?? [];
   const orders = (demo?.orders as Array<Record<string, unknown>>) ?? [];
   const rejections = (autoStatus?.recent_rejections as Array<Record<string, unknown>>) ?? [];
+  const rm = (research?.metrics as Record<string, unknown>) ?? {};
+  const rStrats = Object.entries((research?.strategy_performance as Record<string, Record<string, unknown>>) ?? {});
 
   return (
     <div className="space-y-4">
+      <Panel
+        title="UNRESTRICTED PAPER RESEARCH MODE"
+        subtitle="Isolated ₹25,000 ledger • Max Risk/Trade: DISABLED • Max Daily Loss: DISABLED • Max 5 trades/day • Dynamic Exits • 15:15 IST EOD • LIVE LOCKED OFF"
+        right={<Badge variant="simulated">UNRESTRICTED PAPER RESEARCH</Badge>}
+      >
+        <div className="grid grid-cols-2 gap-2.5 text-xs md:grid-cols-5">
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Initial / Current</div><div className="mt-1 font-semibold">₹{Number(rm.initial_capital ?? 25000).toLocaleString("en-IN")} / <span className="text-sky-300">₹{Number(rm.current_capital ?? 25000).toLocaleString("en-IN")}</span></div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Trades / Open</div><div className="mt-1 font-semibold">{String(rm.total_trades ?? 0)} / {String(rm.open_positions ?? 0)}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Gross Profit / Loss</div><div className="mt-1 font-semibold"><span className="text-emerald-400">₹{Number(rm.gross_profit ?? 0).toFixed(2)}</span> / <span className="text-rose-400">₹{Number(rm.gross_loss ?? 0).toFixed(2)}</span></div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Net Profit / Charges</div><div className="mt-1 font-semibold"><span className={Number(rm.net_profit ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}>₹{Number(rm.net_profit ?? 0).toFixed(2)}</span> / ₹{Number(rm.total_charges_and_slippage ?? 0).toFixed(2)}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">MaxWin / DD / WR / PF</div><div className="mt-1 font-semibold">₹{Number(rm.max_profit_trade ?? 0).toFixed(0)} / {String(rm.max_drawdown_pct ?? "N/A")}% / {String(rm.win_rate_pct ?? "N/A")}% / {String(rm.profit_factor ?? "N/A")}</div></div>
+        </div>
+        {rStrats.length > 0 && (
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-[11px]">
+              <thead className="border-b border-terminal-border text-terminal-muted"><tr><th className="py-1 pr-3">Strategy</th><th className="py-1 pr-3">Trades</th><th className="py-1 pr-3">Wins</th><th className="py-1 pr-3">Gross</th><th className="py-1 pr-3">Charges</th><th className="py-1">Net P&amp;L</th></tr></thead>
+              <tbody className="divide-y divide-terminal-border/60">
+                {rStrats.map(([code, st]) => (
+                  <tr key={code}><td className="py-1 pr-3 font-semibold text-sky-300">{code}</td><td className="py-1 pr-3">{String(st.trades)}</td><td className="py-1 pr-3">{String(st.wins)}</td><td className="py-1 pr-3">₹{Number(st.gross_pnl).toFixed(2)}</td><td className="py-1 pr-3">₹{Number(st.charges).toFixed(2)}</td><td className="py-1 font-semibold">₹{Number(st.net_pnl).toFixed(2)}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {exitCmp?.rankings && exitCmp.rankings.length > 0 && (
+          <div className="mt-3">
+            <div className="mb-1 text-[11px] font-semibold text-slate-300">Dynamic Exit-Method Comparison ({String(exitCmp.entries_tested)} identical entries • {String(exitCmp.data_source)})</div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[11px]">
+                <thead className="border-b border-terminal-border text-terminal-muted"><tr><th className="py-1 pr-3">Exit Method</th><th className="py-1 pr-3">OOS Net ₹</th><th className="py-1 pr-3">Total Net ₹</th><th className="py-1 pr-3">Charges ₹</th><th className="py-1 pr-3">Max DD%</th><th className="py-1 pr-3">Win%</th><th className="py-1">PF</th></tr></thead>
+                <tbody className="divide-y divide-terminal-border/60">
+                  {exitCmp.rankings.map((x) => (
+                    <tr key={String(x.exit_method)}>
+                      <td className="py-1 pr-3 font-semibold">{String(x.exit_method)}</td>
+                      <td className={`py-1 pr-3 font-semibold ${Number(x.oos_net_profit) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>₹{Number(x.oos_net_profit).toFixed(2)}</td>
+                      <td className="py-1 pr-3">₹{Number(x.net_profit).toFixed(2)}</td>
+                      <td className="py-1 pr-3">₹{Number(x.total_charges).toFixed(2)}</td>
+                      <td className="py-1 pr-3">{String(x.max_drawdown_pct)}%</td>
+                      <td className="py-1 pr-3">{String(x.win_rate_pct ?? "N/A")}%</td>
+                      <td className="py-1">{String(x.profit_factor ?? "N/A")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </Panel>
       <Panel title="Auto-Paper Scheduler Health & Heartbeat" subtitle="Monitors continuous automated cycles, crash recovery, data freshness & rejected signals">
         <div className="grid grid-cols-2 gap-3 text-xs md:grid-cols-4">
           <div className="rounded-lg border border-terminal-border bg-terminal-surface p-3">
