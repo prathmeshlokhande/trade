@@ -30,10 +30,12 @@ class ResearchEntryRequest(BaseModel):
     technical_stop_loss: float = Field(gt=0)
     bid: float = Field(gt=0)
     ask: float = Field(gt=0)
-    volume: int = Field(ge=0, default=25000)
-    open_interest: int = Field(ge=0, default=100000)
+    volume: int = Field(ge=0, default=0)
+    open_interest: int = Field(ge=0, default=0)
     strategy_code: str = Field(default="ORB")
     exit_method: str = Field(default=DEFAULT_EXIT_METHOD)
+    data_source_label: str = Field(default="UPSTOX_V2_REST")
+    exchange_timestamp: str | None = None
     idempotency_key: str | None = None
     signal_bar_ts: int | None = None
     requested_mode: str = Field(default=MODE_NAME)
@@ -59,8 +61,20 @@ def research_dashboard(db: Session = Depends(get_db)):
 
 @router.post("/enter")
 def research_enter(payload: ResearchEntryRequest, db: Session = Depends(get_db)):
+    from datetime import datetime, timezone
+
+    data = payload.model_dump()
+    raw_ts = data.pop("exchange_timestamp", None)
+    parsed_ts = None
+    if raw_ts:
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            parsed_ts = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            parsed_ts = None
+    data["exchange_timestamp"] = parsed_ts
     try:
-        res = submit_research_entry(db, **payload.model_dump())
+        res = submit_research_entry(db, **data, _allow_test_fixture=False)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     if not res.get("accepted"):
@@ -105,8 +119,10 @@ def exit_method_comparison():
 
     rankings = compare_dynamic_exit_methods(entry_paths=paths, initial_capital=25000.0, exchange="NSE")
     return {
-        "data_source": "SIMULATED_OPTION_PROXY (from real Yahoo Finance NIFTY_5m_real.csv)",
-        "disclaimer": "Delta-0.50 proxy on identical historical entries — NOT actual exchange option premiums.",
+        "data_source": "SIMULATED_OPTION_PROXY (READ-ONLY historical benchmark from NIFTY_5m_real.csv)",
+        "research_only": True,
+        "creates_paper_entries": False,
+        "disclaimer": "Delta-0.50 proxy benchmark ONLY — NEVER used for actual market-data paper execution.",
         "entries_tested": len(paths),
         "rankings": rankings,
     }

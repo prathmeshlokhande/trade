@@ -30,6 +30,7 @@ from backend.app.engines.strategies import ALL_STRATEGIES
 from backend.app.engines.upstox_market_data import (
     INDEX_INSTRUMENT_KEYS,
     UpstoxReadOnlyClient,
+    _to_utc_dt,
     feed_manager,
     parse_upstox_option_chain_response,
 )
@@ -456,6 +457,7 @@ def run_single_auto_cycle(
                             strategy_code=strat_r.code,
                             exit_method=DEFAULT_EXIT_METHOD,
                             data_source_label=chain_r.get("data_provider", "UPSTOX_V2_REST"),
+                            exchange_timestamp=_to_utc_dt(chain_r.get("exchange_timestamp")),
                             signal_bar_ts=latest_ts_r,
                             now_utc=now_utc,
                         )

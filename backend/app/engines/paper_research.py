@@ -79,7 +79,7 @@ def _ensure_research_ledger(db: Session) -> float:
             mode=MODE_NAME,
             reference_id="PRES-INIT-001",
             description="Isolated UNRESTRICTED PAPER_RESEARCH starting virtual capital (INR 25,000).",
-            verification_status="SIMULATED_OPTION_PROXY",
+            verification_status="PAPER_INITIAL",
         )
     )
     db.commit()
@@ -110,20 +110,52 @@ def submit_research_entry(
     open_interest: int = 100000,
     strategy_code: str = "ORB",
     exit_method: str = DEFAULT_EXIT_METHOD,
-    data_source_label: str = "SIMULATED_OPTION_PROXY",
+    data_source_label: str = "UPSTOX_V2_REST",
+    exchange_timestamp: datetime | None = None,
+    lot_size_verified: bool = False,
     idempotency_key: str | None = None,
     signal_bar_ts: int | None = None,
     requested_mode: str = MODE_NAME,
     now_utc: datetime | None = None,
+    _allow_test_fixture: bool = False,
 ) -> dict:
     """Open an isolated PAPER_RESEARCH CE/PE position.
 
+    - STRICT DATA INTEGRITY: NEVER uses SIMULATED_OPTION_PROXY or fake/unverified option prices
+      for actual market-data paper execution. Returns `NO VERIFIED OPTION DATA` if missing/simulated.
     - NO fixed per-trade risk cap, NO fixed daily loss cap, NO fixed daily trade-count cap.
     - Blocks duplicate signals on the SAME candle via persistent Order.idempotency_key.
     - Allows fresh entries immediately after the previous position closes.
     """
     assert_not_live(requested_mode)
     now = now_utc or datetime.now(timezone.utc)
+    src_upper = (data_source_label or "").upper()
+    verified_providers = {"UPSTOX_V2_REST", "UPSTOX_V3_WS", "VERIFIED LIVE"}
+
+    if not _allow_test_fixture:
+        if src_upper not in verified_providers:
+            return {
+                "accepted": False,
+                "decision": "NO VERIFIED OPTION DATA",
+                "rejection_reasons": ["NO_VERIFIED_OPTION_DATA", "SIMULATED_OR_UNVERIFIED_SOURCE_BLOCKED"],
+                "data_source": data_source_label,
+            }
+        if exchange_timestamp is None:
+            return {
+                "accepted": False,
+                "decision": "NO VERIFIED OPTION DATA",
+                "rejection_reasons": ["MISSING_EXCHANGE_TIMESTAMP"],
+                "data_source": data_source_label,
+            }
+        ex_dt = exchange_timestamp if exchange_timestamp.tzinfo else exchange_timestamp.replace(tzinfo=timezone.utc)
+        age_s = (now - ex_dt).total_seconds()
+        if age_s > 60.0 or age_s < -5.0:
+            return {
+                "accepted": False,
+                "decision": "NO VERIFIED OPTION DATA",
+                "rejection_reasons": ["STALE_OR_INVALID_EXCHANGE_TIMESTAMP"],
+                "data_age_seconds": round(age_s, 2),
+            }
 
     # 1. Persistent duplicate-signal / repeated-entry protection (per candle or explicit key).
     derived_key = idempotency_key
@@ -273,7 +305,7 @@ def tick_research_position(
     trend_reversed: bool = False,
     exit_method: str = DEFAULT_EXIT_METHOD,
     strategy_code: str = "PAPER_RESEARCH_AUTO",
-    data_source_label: str = "SIMULATED_OPTION_PROXY",
+    data_source_label: str = "UPSTOX_V2_REST",
     now_utc: datetime | None = None,
 ) -> dict:
     now = now_utc or datetime.now(timezone.utc)

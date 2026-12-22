@@ -67,6 +67,8 @@ def test_unlimited_sequential_trades_over_five_and_duplicate_candle_protection(d
             bid=399.5,
             ask=400.5,
             strategy_code="ORB",
+            data_source_label="UPSTOX_V2_REST",
+            exchange_timestamp=morning,
             signal_bar_ts=bar_ts,
             now_utc=morning,
         )
@@ -84,6 +86,8 @@ def test_unlimited_sequential_trades_over_five_and_duplicate_candle_protection(d
             bid=399.5,
             ask=400.5,
             strategy_code="ORB",
+            data_source_label="UPSTOX_V2_REST",
+            exchange_timestamp=morning,
             signal_bar_ts=bar_ts,
             now_utc=morning,
         )
@@ -101,6 +105,8 @@ def test_unlimited_sequential_trades_over_five_and_duplicate_candle_protection(d
             technical_stop_loss=340.0,
             bid=399.5,
             ask=400.5,
+            data_source_label="UPSTOX_V2_REST",
+            exchange_timestamp=morning,
             signal_bar_ts=bar_ts + 60,
             now_utc=morning,
         )
@@ -127,6 +133,8 @@ def test_unlimited_sequential_trades_over_five_and_duplicate_candle_protection(d
         technical_stop_loss=4500.0,
         bid=4999.0,
         ask=5001.0,
+        data_source_label="UPSTOX_V2_REST",
+        exchange_timestamp=morning,
         signal_bar_ts=base_bar + 9999,
         now_utc=morning,
     )
@@ -162,6 +170,7 @@ def test_zero_trades_when_no_qualifying_signals_and_auto_eod_exit(test_db_engine
     chain = {
         "status": "VERIFIED LIVE",
         "data_provider": "UPSTOX_V2_REST",
+        "exchange_timestamp": "2026-12-21T05:00:00+00:00",
         "atm_strike": 24000.0,
         "expiry_date": "2026-12-24",
         "pcr_oi": 1.0,
@@ -246,3 +255,111 @@ def test_research_dashboard_and_exit_comparison_api(client):
     c = client.get("/api/v1/paper-research/exit-comparison")
     assert c.status_code == 200
     assert len(c.json()["rankings"]) == 5
+    assert c.json()["research_only"] is True
+    assert c.json()["creates_paper_entries"] is False
+
+
+def test_simulated_proxy_blocked_and_live_data_to_trailing_exit_workflow(client, db_session):
+    # 1. API MUST reject SIMULATED_OPTION_PROXY & missing exchange timestamps with HTTP 422!
+    bad_proxy = client.post(
+        "/api/v1/paper-research/enter",
+        json={
+            "symbol": "NIFTY",
+            "option_type": "CE",
+            "strike": 24000,
+            "expiry_date": "2026-12-31",
+            "entry_price": 120.0,
+            "technical_stop_loss": 100.0,
+            "bid": 119.5,
+            "ask": 120.5,
+            "volume": 50000,
+            "open_interest": 150000,
+            "data_source_label": "SIMULATED_OPTION_PROXY",
+        },
+    )
+    assert bad_proxy.status_code == 422
+    assert bad_proxy.json()["detail"]["decision"] == "NO VERIFIED OPTION DATA"
+
+    bad_no_ts = client.post(
+        "/api/v1/paper-research/enter",
+        json={
+            "symbol": "NIFTY",
+            "option_type": "CE",
+            "strike": 24000,
+            "expiry_date": "2026-12-31",
+            "entry_price": 120.0,
+            "technical_stop_loss": 100.0,
+            "bid": 119.5,
+            "ask": 120.5,
+            "volume": 50000,
+            "open_interest": 150000,
+            "data_source_label": "UPSTOX_V2_REST",
+            "exchange_timestamp": None,
+        },
+    )
+    assert bad_no_ts.status_code == 422
+    assert "MISSING_EXCHANGE_TIMESTAMP" in bad_no_ts.json()["detail"]["rejection_reasons"]
+
+    # 2. Full verified live-data -> paper entry -> trailing ratchet -> trailing exit lifecycle!
+    from backend.app.engines.upstox_market_data import parse_upstox_option_chain_response
+
+    now = datetime(2026, 12, 23, 5, 0, 0, tzinfo=timezone.utc)
+    oc = parse_upstox_option_chain_response(
+        "NIFTY",
+        {
+            "data": [
+                {
+                    "strike_price": 24000,
+                    "expiry": "2026-12-31",
+                    "underlying_spot_price": 24005.0,
+                    "call_options": {
+                        "instrument_key": "NSE_FO|99999",
+                        "market_data": {"ltp": 120.0, "bid_price": 119.5, "ask_price": 120.5, "volume": 55000, "oi": 220000, "prev_oi": 200000},
+                        "option_greeks": {"iv": 13.8, "delta": 0.51, "gamma": 0.0012, "theta": -11.4, "vega": 8.2},
+                    },
+                    "put_options": {
+                        "instrument_key": "NSE_FO|99998",
+                        "market_data": {"ltp": 112.0, "bid_price": 111.5, "ask_price": 112.5, "volume": 48000, "oi": 240000, "prev_oi": 210000},
+                        "option_greeks": {"iv": 14.1, "delta": -0.49, "gamma": 0.0012, "theta": -11.0, "vega": 8.2},
+                    },
+                }
+            ]
+        },
+        now_utc=now,
+    )
+    assert oc["pcr_consistent_expiry"] is True and oc["rows"][0]["ce"]["ltp"] == 120.0
+    inst = db_session.query(Instrument).filter(Instrument.symbol == "NIFTY").first()
+    inst.lot_size = 75
+    db_session.commit()
+
+    leg = oc["rows"][0]["ce"]
+    entered = submit_research_entry(
+        db_session,
+        symbol="NIFTY",
+        option_type="CE",
+        strike=24000.0,
+        expiry_date=oc["expiry_date"],
+        entry_price=leg["ltp"],
+        technical_stop_loss=105.0,
+        bid=leg["bid"],
+        ask=leg["ask"],
+        volume=leg["volume"],
+        open_interest=leg["oi"],
+        strategy_code="ORB",
+        exit_method="HYBRID_TRAILING",
+        data_source_label=oc["data_provider"],
+        exchange_timestamp=now,
+        signal_bar_ts=int(now.timestamp()),
+        now_utc=now,
+    )
+    assert entered["accepted"] is True
+
+    # Price rallies 120 -> 145 -> 165 (trailing stop ratchets UP, never widens!)
+    t1 = tick_research_position(db_session, entered["position_id"], 145.0, now_utc=now)
+    t2 = tick_research_position(db_session, entered["position_id"], 165.0, now_utc=now)
+    assert t2["trailing_stop"] >= t1["trailing_stop"] > 105.0
+
+    # Pullback below trailed stop exits cleanly & books net profit after charges!
+    ex = tick_research_position(db_session, entered["position_id"], t2["trailing_stop"] - 1.0, now_utc=now)
+    assert ex["action"] == "CLOSED"
+    assert ex["gross_pnl"] > 0 and ex["charges"] > 0 and ex["balance_after"] > 25000.0
