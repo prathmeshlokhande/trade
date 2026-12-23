@@ -249,7 +249,7 @@ def get_option_chain(
         }
 
     try:
-        raw = client.fetch_option_chain(meta["instrument_key"], expiry_date=expiry or "current_week")
+        raw = client.fetch_option_chain(meta["instrument_key"], expiry_date=expiry)
         parsed = parse_upstox_option_chain_response(sym, raw, now_utc=datetime.now(timezone.utc))
         if parsed.get("rows"):
             feed_manager.option_chain_cache[sym] = parsed

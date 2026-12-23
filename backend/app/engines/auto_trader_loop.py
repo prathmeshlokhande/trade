@@ -115,7 +115,7 @@ def _fetch_upstox_option_chain(symbol: str) -> dict[str, Any]:
     client = UpstoxReadOnlyClient()
     if not meta or not client.is_configured():
         return {"status": "DATA UNAVAILABLE", "rows": []}
-    raw = client.fetch_option_chain(meta["instrument_key"], expiry_date="current_week")
+    raw = client.fetch_option_chain(meta["instrument_key"], expiry_date=None)
     parsed = parse_upstox_option_chain_response(symbol.upper(), raw)
     if parsed.get("rows"):
         feed_manager.option_chain_cache[symbol.upper()] = parsed

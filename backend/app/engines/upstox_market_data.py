@@ -615,17 +615,59 @@ class UpstoxReadOnlyClient:
         resp.raise_for_status()
         return resp.json().get("data", {})
 
+    def fetch_active_expiries_and_lot_size(self, instrument_key: str, timeout: float = 15.0) -> dict[str, Any]:
+        """Resolve exact active expiry dates & exchange lot_size/tick_size via official `/v2/option/contract`."""
+        if not self.is_configured():
+            raise RuntimeError("UPSTOX_ANALYTICS_TOKEN not configured.")
+        resp = httpx.get(
+            f"{UPSTOX_API_BASE}/v2/option/contract",
+            params={"instrument_key": instrument_key},
+            headers=self._headers(),
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        rows = resp.json().get("data") or []
+        today_ist = datetime.now(KOLKATA_TZ).date().isoformat()
+        expiries = sorted({str(r.get("expiry")) for r in rows if r.get("expiry") and str(r.get("expiry")) >= today_ist})
+        lot_size = None
+        tick_size = None
+        for r in rows:
+            if r.get("lot_size") and int(r["lot_size"]) > 0:
+                lot_size = int(r["lot_size"])
+                tick_size = float(r.get("tick_size") or 0.05)
+                break
+        return {"expiries": expiries, "nearest_expiry": expiries[0] if expiries else None, "lot_size": lot_size, "tick_size": tick_size}
+
     def fetch_option_chain(
         self,
         instrument_key: str,
-        expiry_date: str = "current_week",
+        expiry_date: str | None = None,
         timeout: float = 15.0,
     ) -> dict[str, Any]:
         if not self.is_configured():
             raise RuntimeError("UPSTOX_ANALYTICS_TOKEN not configured.")
+        target_expiry = expiry_date
+        if not target_expiry or target_expiry == "current_week":
+            # Prefer exact active expiry from `/v2/option/contract` (handles Tuesday NIFTY & monthly BANKNIFTY expiries!).
+            try:
+                meta = self.fetch_active_expiries_and_lot_size(instrument_key, timeout=timeout)
+                if meta.get("nearest_expiry"):
+                    target_expiry = meta["nearest_expiry"]
+                    key_to_sym = {v["instrument_key"]: k for k, v in INDEX_INSTRUMENT_KEYS.items()}
+                    sym = key_to_sym.get(instrument_key)
+                    if sym and meta.get("lot_size"):
+                        feed_manager.verified_instruments[sym] = {
+                            "lot_size": meta["lot_size"],
+                            "tick_size": meta["tick_size"] or 0.05,
+                            "nearest_expiry": meta["nearest_expiry"],
+                        }
+            except Exception as exc:
+                logger.warning("Could not resolve active expiry via /v2/option/contract for %s: %s", instrument_key, exc)
+                target_expiry = target_expiry or "current_week"
+
         resp = httpx.get(
             f"{UPSTOX_API_BASE}/v2/option/chain",
-            params={"instrument_key": instrument_key, "expiry_date": expiry_date},
+            params={"instrument_key": instrument_key, "expiry_date": target_expiry},
             headers=self._headers(),
             timeout=timeout,
         )
@@ -709,7 +751,8 @@ def parse_upstox_option_chain_response(symbol: str, payload: dict[str, Any], now
     expiries_seen: set[str] = set()
     rows: list[dict[str, Any]] = []
     spot_price: float | None = None
-    latest_exch_ts: datetime | None = None
+    live_tick = feed_manager.ticks.get(symbol.upper())
+    latest_exch_ts: datetime | None = _to_utc_dt(live_tick.get("exchange_timestamp")) if live_tick else None
 
     for item in raw_rows:
         strike = float(item.get("strike_price") or 0.0)
