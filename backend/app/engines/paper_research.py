@@ -202,8 +202,11 @@ def submit_research_entry(
     if open_count >= MAX_SIMULTANEOUS_POSITIONS:
         reasons.append("MAX_SIMULTANEOUS_POSITIONS")
 
+    from backend.app.engines.upstox_market_data import feed_manager
+
     available = _ensure_research_ledger(db)
-    qty = inst.lot_size
+    verified_meta = feed_manager.verified_instruments.get(inst.symbol.upper())
+    qty = int(verified_meta["lot_size"]) if (verified_meta and verified_meta.get("lot_size")) else inst.lot_size
     deployed_capital = round(entry_price * qty, 2)
     if available <= 0 or deployed_capital > available:
         reasons.append("INSUFFICIENT_VIRTUAL_CAPITAL")
@@ -230,7 +233,7 @@ def submit_research_entry(
         trading_symbol=trading_symbol,
         side="BUY",
         quantity=qty,
-        lot_size=inst.lot_size,
+        lot_size=qty,
         price=entry_price,
         mode=MODE_NAME,
         stop_loss=technical_stop_loss,
