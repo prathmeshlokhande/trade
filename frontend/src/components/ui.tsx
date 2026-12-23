@@ -119,9 +119,11 @@ export function SimulatedNotice({ text, status }: { text?: string; status?: stri
   const isLive = s === "VERIFIED LIVE";
   const boxClass = isLive
     ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
-    : s === "SIMULATED"
-      ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
-      : "border-rose-500/35 bg-rose-500/10 text-rose-200";
+    : s === "DELAYED"
+      ? "border-sky-500/35 bg-sky-500/10 text-sky-200"
+      : s === "SIMULATED"
+        ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+        : "border-rose-500/35 bg-rose-500/10 text-rose-200";
   return (
     <div className={`rounded-lg border px-3 py-2 text-xs ${boxClass}`}>
       <span className="font-semibold">{s}:</span>{" "}

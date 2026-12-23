@@ -57,7 +57,9 @@ export function OverviewScreen({
         text={
           idxStatus === "VERIFIED LIVE"
             ? "Authenticated Upstox V3 WebSocket feed active. Real orders remain strictly disabled (LIVE_TRADING_ENABLED=false)."
-            : "Fake, static, cached, and synthetic market prices have been removed. Configure UPSTOX_ANALYTICS_TOKEN in environment variables for verified real-time Upstox V3 data. Real orders remain strictly disabled (LIVE_TRADING_ENABLED=false)."
+            : idxStatus === "DELAYED"
+              ? "Connected to Upstox V3 WebSocket. Market is closed (IST) — showing last verified exchange print. Auto-switches to VERIFIED LIVE at 09:15 IST. Real orders remain strictly disabled (LIVE_TRADING_ENABLED=false)."
+              : "Fake, static, cached, and synthetic market prices have been removed. Configure UPSTOX_ANALYTICS_TOKEN in environment variables for verified real-time Upstox V3 data. Real orders remain strictly disabled (LIVE_TRADING_ENABLED=false)."
         }
       />
 

@@ -634,7 +634,9 @@ class UpstoxReadOnlyClient:
         for r in rows:
             if r.get("lot_size") and int(r["lot_size"]) > 0:
                 lot_size = int(r["lot_size"])
-                tick_size = float(r.get("tick_size") or 0.05)
+                raw_tick = float(r.get("tick_size") or 0.05)
+                # Upstox /v2/option/contract returns tick_size in paise (e.g. 5.0 => INR 0.05).
+                tick_size = round(raw_tick / 100.0, 2) if raw_tick >= 1.0 else raw_tick
                 break
         return {"expiries": expiries, "nearest_expiry": expiries[0] if expiries else None, "lot_size": lot_size, "tick_size": tick_size}
 
@@ -1188,6 +1190,17 @@ async def start_upstox_ws_background_task() -> None:
                     }
                     await ws.send(json.dumps(sub_msg).encode("utf-8"))
                     logger.info("Connected to Upstox Market Data Feed V3 (%d instruments).", len(keys))
+                    # Warm verified option-chain snapshots once so Overview Option cards populate immediately.
+                    def _warm_option_chains() -> None:
+                        for sym_w in ("NIFTY", "BANKNIFTY", "SENSEX"):
+                            try:
+                                raw_oc = feed_manager.client.fetch_option_chain(INDEX_INSTRUMENT_KEYS[sym_w]["instrument_key"])
+                                parsed_oc = parse_upstox_option_chain_response(sym_w, raw_oc)
+                                if parsed_oc.get("rows"):
+                                    feed_manager.option_chain_cache[sym_w] = parsed_oc
+                            except Exception as exc_w:
+                                logger.warning("Option chain warmup skipped for %s: %s", sym_w, exc_w)
+                    asyncio.create_task(asyncio.to_thread(_warm_option_chains))
                     async for message in ws:
                         if isinstance(message, (bytes, bytearray)):
                             decoded = decode_upstox_v3_feed_response(bytes(message))
