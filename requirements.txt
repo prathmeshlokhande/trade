@@ -10,6 +10,7 @@ httpx==0.28.1
 
 # Database (SQLite default + PostgreSQL ready)
 SQLAlchemy==2.0.36
+psycopg[binary]==3.2.3
 
 # Security
 PyJWT==2.10.1

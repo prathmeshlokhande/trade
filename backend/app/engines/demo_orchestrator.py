@@ -289,6 +289,9 @@ def execute_demo_order(
         strike=strike,
         expiry_date=expiry_date,
         quantity=qty,
+        lot_size=inst.lot_size,
+        strategy_code=strategy_code,
+        verification_status=market_data_source,
         avg_entry_price=entry_price,
         current_price=entry_price,
         stop_loss=stop_loss_price,
@@ -354,11 +357,11 @@ def tick_demo_position(
         pos.unrealized_pnl = 0.0
         pos.closed_at = now
 
-        ver_status = "TEST_FIXTURE" if is_test_fixture else "SANDBOX_EXECUTION"
+        ver_status = "TEST_FIXTURE" if is_test_fixture else (pos.verification_status or "SANDBOX_EXECUTION")
         trade = Trade(
             instrument_id=pos.instrument_id,
             mode="DEMO",
-            strategy_code=strategy_code,
+            strategy_code=pos.strategy_code or strategy_code,
             trading_symbol=pos.trading_symbol,
             option_type=pos.option_type,
             strike=pos.strike,

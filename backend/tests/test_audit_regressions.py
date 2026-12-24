@@ -102,10 +102,18 @@ def test_performance_includes_upstox_verified_gross_net_pf_and_real_drawdown(cli
     assert perf["profit_factor"] == round(880.0 / 1620.0, 2)  # 0.54 (net)
     assert perf["max_drawdown_pct"] > 0.0
 
-    # Overview (PAPER mode) must NOT include PAPER_RESEARCH trades!
-    ov = client.get("/api/v1/system/overview").json()["cards"]
-    assert ov["total_trades"] == 0
-    assert ov["current_capital"] == 25000.0
+    # Overview (explicit PAPER mode) must NOT include PAPER_RESEARCH trades!
+    ov_paper = client.get("/api/v1/system/overview?mode=PAPER").json()["cards"]
+    assert ov_paper["total_trades"] == 0
+    assert ov_paper["current_capital"] == 25000.0
+
+    # Overview (default PAPER_RESEARCH mode) includes the 2 PAPER_RESEARCH trades and disables ₹250/₹500/2 limits!
+    ov_pr_resp = client.get("/api/v1/system/overview").json()
+    assert ov_pr_resp["selected_mode"] == "PAPER_RESEARCH"
+    assert ov_pr_resp["cards"]["total_trades"] == 2
+    assert ov_pr_resp["risk_config"]["max_risk_per_trade_inr"] is None
+    assert ov_pr_resp["risk_config"]["max_daily_loss_inr"] is None
+    assert ov_pr_resp["risk_config"]["max_trades_per_day"] is None
 
     # PAPER_RESEARCH dashboard exposes both gross_profit_factor and net_profit_factor!
     pr = client.get("/api/v1/paper-research/dashboard").json()["metrics"]

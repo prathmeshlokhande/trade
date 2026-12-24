@@ -27,7 +27,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getOverview: () => request<import("../types/api").OverviewData>("/api/v1/system/overview"),
+  getOverview: (mode: import("../types/api").TradingMode = "PAPER_RESEARCH") =>
+    request<import("../types/api").OverviewData>(`/api/v1/system/overview?mode=${encodeURIComponent(mode)}`),
+  getLivePaper: (mode: import("../types/api").TradingMode = "PAPER_RESEARCH") =>
+    request<import("../types/api").LivePaperSnapshot>(`/api/v1/trading/live-paper?mode=${encodeURIComponent(mode)}`),
+  getBackups: () => request<import("../types/api").BackupListResponse>("/api/v1/system/backups"),
+  createBackup: () =>
+    request<{ file: string; path: string; created_at_utc: string; counts: Record<string, number> }>("/api/v1/system/backups/create", {
+      method: "POST",
+    }),
   getWatch: () =>
     request<{
       market_status: import("../types/api").MarketStatus;
@@ -93,9 +101,12 @@ export const api = {
   getOptionChain: (symbol: string) =>
     request<import("../types/api").OptionChainResponse>(`/api/v1/market/option-chain?symbol=${encodeURIComponent(symbol)}`),
   getSignals: () => request<{ items: Array<Record<string, unknown>>; note: string }>("/api/v1/trading/signals"),
-  getPositions: () => request<{ items: Array<Record<string, unknown>> }>("/api/v1/trading/positions"),
-  getOrders: () => request<{ items: Array<Record<string, unknown>> }>("/api/v1/trading/orders"),
-  getTrades: () => request<{ items: Array<Record<string, unknown>> }>("/api/v1/trading/trades"),
+  getPositions: (mode?: string) =>
+    request<{ items: Array<Record<string, unknown>> }>(mode ? `/api/v1/trading/positions?mode=${encodeURIComponent(mode)}` : "/api/v1/trading/positions"),
+  getOrders: (mode?: string) =>
+    request<{ items: Array<Record<string, unknown>> }>(mode ? `/api/v1/trading/orders?mode=${encodeURIComponent(mode)}` : "/api/v1/trading/orders"),
+  getTrades: (mode?: string) =>
+    request<{ items: Array<Record<string, unknown>> }>(mode ? `/api/v1/trading/trades?mode=${encodeURIComponent(mode)}` : "/api/v1/trading/trades"),
   getRiskEvents: () => request<{ items: Array<Record<string, unknown>> }>("/api/v1/trading/risk-events"),
   getLiveReadiness: () => request<import("../types/api").LiveReadiness>("/api/v1/trading/live-readiness"),
   requestModeChange: (target_mode: "PAPER" | "BACKTEST" | "LIVE", reason = "") =>

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, safeFetchJson } from "../lib/api";
 import type {
   AuditLogItem,
+  BackupListResponse,
   BrokerItem,
   CapitalLedgerResponse,
   NotificationItem,
@@ -30,7 +31,7 @@ export function RiskManagementScreen({ onUpdated }: { onUpdated: () => void }) {
       target_price: Number(calcTp),
       lot_size: Number(calcLot),
       available_capital: config.initial_capital_inr,
-      max_risk_inr: config.max_risk_per_trade_inr,
+      max_risk_inr: config.max_risk_per_trade_inr ?? 250,
       exchange: "NSE",
       half_spread_points: 0.25,
     });
@@ -114,15 +115,15 @@ export function RiskManagementScreen({ onUpdated }: { onUpdated: () => void }) {
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 text-xs">
           <label className="space-y-1">
             <span className="text-terminal-muted">Max Planned Risk / Trade (INR)</span>
-            <input type="number" value={config.max_risk_per_trade_inr} onChange={(e) => setConfig({ ...config, max_risk_per_trade_inr: Number(e.target.value) })} className="w-full rounded-lg border border-terminal-border bg-terminal-surface px-3 py-2 text-slate-100" />
+            <input type="number" value={config.max_risk_per_trade_inr ?? 250} onChange={(e) => setConfig({ ...config, max_risk_per_trade_inr: Number(e.target.value) })} className="w-full rounded-lg border border-terminal-border bg-terminal-surface px-3 py-2 text-slate-100" />
           </label>
           <label className="space-y-1">
             <span className="text-terminal-muted">Max Planned Daily Loss (INR)</span>
-            <input type="number" value={config.max_daily_loss_inr} onChange={(e) => setConfig({ ...config, max_daily_loss_inr: Number(e.target.value) })} className="w-full rounded-lg border border-terminal-border bg-terminal-surface px-3 py-2 text-slate-100" />
+            <input type="number" value={config.max_daily_loss_inr ?? 500} onChange={(e) => setConfig({ ...config, max_daily_loss_inr: Number(e.target.value) })} className="w-full rounded-lg border border-terminal-border bg-terminal-surface px-3 py-2 text-slate-100" />
           </label>
           <label className="space-y-1">
             <span className="text-terminal-muted">Max Trades / Day</span>
-            <input type="number" value={config.max_trades_per_day} onChange={(e) => setConfig({ ...config, max_trades_per_day: Number(e.target.value) })} className="w-full rounded-lg border border-terminal-border bg-terminal-surface px-3 py-2 text-slate-100" />
+            <input type="number" value={config.max_trades_per_day ?? 2} onChange={(e) => setConfig({ ...config, max_trades_per_day: Number(e.target.value) })} className="w-full rounded-lg border border-terminal-border bg-terminal-surface px-3 py-2 text-slate-100" />
           </label>
           <label className="space-y-1">
             <span className="text-terminal-muted">Minimum Net Risk-Reward Ratio</span>
@@ -508,26 +509,92 @@ export function LogsScreen() {
 
 export function SettingsScreen() {
   const [items, setItems] = useState<Array<{ key: string; value: unknown; category: string; description: string }>>([]);
-  useEffect(() => { api.getSettings().then((r) => setItems(r.items)).catch(() => {}); }, []);
+  const [backups, setBackups] = useState<BackupListResponse | null>(null);
+  const [msg, setMsg] = useState("");
+
+  const loadBackups = () => {
+    api.getBackups().then(setBackups).catch(() => {});
+  };
+
+  useEffect(() => {
+    api.getSettings().then((r) => setItems(r.items)).catch(() => {});
+    loadBackups();
+  }, []);
+
+  const createBackupNow = async () => {
+    setMsg("");
+    try {
+      const res = await api.createBackup();
+      setMsg(`Backup created: ${res.file} (${res.counts.trades} trades, ${res.counts.capital_ledger} ledger rows).`);
+      loadBackups();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Backup creation failed.");
+    }
+  };
+
   return (
-    <Panel title="Platform Settings" subtitle="Safety-protected keys cannot be altered from generic settings API">
-      <div className="overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-terminal-border text-terminal-muted">
-            <tr><th className="py-2 pr-3">Category</th><th className="py-2 pr-3">Key</th><th className="py-2 pr-3">Value</th><th className="py-2">Description</th></tr>
-          </thead>
-          <tbody className="divide-y divide-terminal-border/60">
-            {items.map((s) => (
-              <tr key={s.key}>
-                <td className="py-2 pr-3"><Badge>{s.category}</Badge></td>
-                <td className="py-2 pr-3 font-mono text-[11px] text-sky-300">{s.key}</td>
-                <td className="py-2 pr-3 font-mono text-[11px]">{JSON.stringify(s.value)}</td>
-                <td className="py-2 text-slate-400">{s.description}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </Panel>
+    <div className="space-y-4">
+      <Panel
+        title="Database Persistence & Automatic Backups"
+        subtitle={backups?.persistence_note ?? "Checking database dialect and backup snapshots..."}
+        right={
+          <button
+            onClick={createBackupNow}
+            className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+          >
+            Create Backup Now
+          </button>
+        }
+      >
+        {msg && <div className="mb-3 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{msg}</div>}
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+          <Badge variant={backups?.durable_postgres_active ? "good" : "warn"}>
+            DB: {backups?.database_dialect?.toUpperCase() ?? "UNKNOWN"}
+          </Badge>
+          <Badge variant={backups?.durable_postgres_active ? "good" : "simulated"}>
+            {backups?.durable_postgres_active ? "DURABLE POSTGRES" : "SET DATABASE_URL FOR DURABLE POSTGRES"}
+          </Badge>
+          <span className="text-slate-400">Snapshots saved: {backups?.items.length ?? 0}</span>
+        </div>
+        {(backups?.items.length ?? 0) > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[480px] text-left text-xs">
+              <thead className="border-b border-terminal-border text-terminal-muted">
+                <tr><th className="py-1.5 pr-3">Snapshot File</th><th className="py-1.5 pr-3">Size</th><th className="py-1.5">Modified (UTC)</th></tr>
+              </thead>
+              <tbody className="divide-y divide-terminal-border/60">
+                {backups!.items.slice(0, 10).map((b) => (
+                  <tr key={b.file}>
+                    <td className="py-1.5 pr-3 font-mono text-[11px] text-sky-300">{b.file}</td>
+                    <td className="py-1.5 pr-3 tabular-nums">{(b.size_bytes / 1024).toFixed(1)} KB</td>
+                    <td className="py-1.5 text-slate-400">{b.modified_utc.slice(0, 19).replace("T", " ")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+
+      <Panel title="Platform Settings" subtitle="Safety-protected keys cannot be altered from generic settings API">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-terminal-border text-terminal-muted">
+              <tr><th className="py-2 pr-3">Category</th><th className="py-2 pr-3">Key</th><th className="py-2 pr-3">Value</th><th className="py-2">Description</th></tr>
+            </thead>
+            <tbody className="divide-y divide-terminal-border/60">
+              {items.map((s) => (
+                <tr key={s.key}>
+                  <td className="py-2 pr-3"><Badge>{s.category}</Badge></td>
+                  <td className="py-2 pr-3 font-mono text-[11px] text-sky-300">{s.key}</td>
+                  <td className="py-2 pr-3 font-mono text-[11px]">{JSON.stringify(s.value)}</td>
+                  <td className="py-2 text-slate-400">{s.description}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Panel>
+    </div>
   );
 }

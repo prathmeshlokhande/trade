@@ -26,11 +26,148 @@ export interface MarketStatus {
   timestamp_ist: string;
 }
 
+export type TradingMode = "PAPER_RESEARCH" | "PAPER" | "DEMO";
+
+export interface LiveOpenTrade {
+  id: number;
+  trade_number: number;
+  mode: string;
+  entry_ts: string;
+  entry_ts_ist: string;
+  strategy_code: string;
+  symbol: string;
+  trading_symbol: string;
+  option_type: string;
+  strike: number;
+  expiry_date: string;
+  lot_size: number;
+  quantity: number;
+  lots: number;
+  entry_price: number;
+  current_price: number;
+  stop_loss: number;
+  initial_stop: number;
+  target_price: number | null;
+  target_mode: string;
+  trailing_stop: number;
+  deployed_capital: number;
+  estimated_charges: number;
+  unrealized_gross_pnl: number;
+  unrealized_pnl: number;
+  estimated_net_pnl: number;
+  status: string;
+  data_source: string;
+  exchange_timestamp: string | null;
+}
+
+export interface LiveClosedTrade {
+  id: number;
+  trade_number: number;
+  mode: string;
+  strategy_code: string;
+  symbol: string;
+  trading_symbol: string;
+  option_type: string;
+  strike: number;
+  expiry_date: string;
+  lot_size: number;
+  quantity: number;
+  entry_price: number;
+  exit_price: number;
+  gross_pnl: number;
+  total_charges: number;
+  net_pnl: number;
+  exit_reason: string;
+  verification_status: string;
+  entry_ts: string;
+  exit_ts: string;
+  entry_ts_ist: string;
+  exit_ts_ist: string;
+}
+
+export interface LivePaperSnapshot {
+  mode: TradingMode;
+  config: {
+    mode: string;
+    badge: string;
+    initial_virtual_capital_inr: number;
+    max_risk_per_trade_inr: number | null;
+    max_daily_loss_inr: number | null;
+    max_trades_per_day: number | null;
+    signal_based_unlimited: boolean;
+    max_simultaneous_positions: number;
+    mandatory_eod_squareoff_ist: string;
+    live_trading_enabled: boolean;
+  };
+  data_integrity: {
+    status: string;
+    data_provider: string;
+    ws_state: string;
+    ws_connected: boolean;
+    is_live_data: boolean;
+    token_configured: boolean;
+  };
+  summary: {
+    starting_capital: number;
+    initial_capital: number;
+    current_capital: number;
+    available_capital: number;
+    invested_capital: number;
+    trades_today: number;
+    open_positions: number;
+    closed_positions: number;
+    total_trades: number;
+    winning_trades: number;
+    losing_trades: number;
+    gross_profit: number;
+    gross_loss: number;
+    realized_gross_pnl: number;
+    total_charges: number;
+    realized_pnl: number;
+    todays_pnl: number;
+    today_realized_pnl: number;
+    unrealized_gross_pnl: number;
+    estimated_open_charges: number;
+    unrealized_pnl: number;
+    total_net_pnl: number;
+    win_rate_pct: number | null;
+    gross_profit_factor: number | null;
+    net_profit_factor: number | null;
+    profit_factor: number | null;
+    max_drawdown_pct: number | null;
+    max_profit_trade: number;
+    worst_loss_trade: number;
+    worst_case_loss_exposure: number;
+    avg_profit_per_trade: number | null;
+    avg_loss_per_trade: number | null;
+    avg_net_per_trade: number | null;
+    reconciliation_ok: boolean;
+    reconciliation_diff: number;
+  };
+  open_trades: LiveOpenTrade[];
+  recently_closed: LiveClosedTrade[];
+  all_trades: LiveClosedTrade[];
+  updated_at_utc: string;
+}
+
+export interface BackupListResponse {
+  database_dialect: string;
+  durable_postgres_active: boolean;
+  persistence_note: string;
+  items: Array<{
+    file: string;
+    size_bytes: number;
+    modified_utc: string;
+  }>;
+}
+
 export interface RiskConfig {
   initial_capital_inr: number;
-  max_risk_per_trade_inr: number;
-  max_daily_loss_inr: number;
-  max_trades_per_day: number;
+  max_risk_per_trade_inr: number | null;
+  max_daily_loss_inr: number | null;
+  max_trades_per_day: number | null;
+  signal_based_unlimited?: boolean;
+  badge?: string;
   min_risk_reward_ratio: number;
   max_simultaneous_positions: number;
   intraday_squareoff_time_ist: string;
@@ -56,17 +193,27 @@ export interface LiveReadiness {
 }
 
 export interface OverviewData {
+  selected_mode?: TradingMode;
   cards: {
     current_capital: number;
     starting_capital: number;
     todays_pnl: number;
+    realized_pnl?: number;
+    unrealized_pnl?: number;
+    unrealized_gross_pnl?: number;
+    total_charges?: number;
     total_pnl: number;
     available_balance: number;
     deployed_capital: number;
     active_positions: number;
+    trades_today?: number;
+    winning_trades?: number;
+    losing_trades?: number;
     win_rate_pct: number | null;
     max_drawdown_pct: number | null;
     profit_factor: number | null;
+    gross_profit_factor?: number | null;
+    net_profit_factor?: number | null;
     total_trades: number;
     market_status: MarketStatus;
     broker_connection_status: string;

@@ -64,17 +64,28 @@ def main() -> None:
 
             page.goto("http://127.0.0.1:8015", wait_until="networkidle")
             header = page.inner_text("header")
-            assert "PAPER TRADING" in header or "HALTED" in header
+            assert "PAPER_RESEARCH" in header or "PAPER TRADING" in header or "HALTED" in header
             assert "LIVE: DISABLED" in header
             assert any(lbl in header for lbl in ("DATA UNAVAILABLE", "DISCONNECTED", "VERIFIED LIVE", "DELAYED", "STALE"))
             assert "DATA: SIMULATED" not in header
             body_overview = page.inner_text("main")
             assert "25,000" in body_overview
+            assert "LIVE PAPER TRADING" in body_overview.upper()
+            assert "DISABLED" in body_overview.upper()
+            assert "UNLIMITED" in body_overview.upper()
             for fake_px in ("24150.00", "51850.00", "79600.00"):
                 assert fake_px not in body_overview, f"Fake hardcoded price leaked onto Overview: {fake_px}"
             for card_label in ("NIFTY 50", "BANK NIFTY", "SENSEX", "INDIA VIX", "UPSTOX V3 WS HEALTH", "ACTUAL OPTION PREMIUM", "BID / ASK SPREAD", "PCR (SAME EXPIRY)"):
                 assert card_label in body_overview.upper(), f"Missing dashboard card: {card_label}"
             page.screenshot(path="reports/e2e_screenshots/01_overview.png", full_page=True)
+
+            # Verify mode selector switching (PAPER_RESEARCH -> PAPER -> PAPER_RESEARCH)
+            page.get_by_role("button", name="PAPER", exact=True).first.click()
+            page.wait_for_timeout(300)
+            assert "PAPER TRADING" in page.inner_text("header") or "HALTED" in page.inner_text("header")
+            page.get_by_role("button", name="RESEARCH", exact=True).first.click()
+            page.wait_for_timeout(300)
+            assert "PAPER_RESEARCH" in page.inner_text("header") or "HALTED" in page.inner_text("header")
 
             for label in ALL_NAV_LABELS:
                 btn = page.get_by_role("button", name=label, exact=False).first

@@ -22,7 +22,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import type { ScreenId } from "../types/api";
+import type { ScreenId, TradingMode } from "../types/api";
 import { Badge, DataStatusBadge } from "./ui";
 
 export const NAV_ITEMS: Array<{ id: ScreenId; label: string; group: string; icon: typeof LayoutDashboard }> = [
@@ -51,6 +51,8 @@ export function Layout({
   activeScreen,
   onSelectScreen,
   mode,
+  selectedMode,
+  onSelectMode,
   killSwitchActive,
   dataSource,
   wsConnected,
@@ -60,6 +62,8 @@ export function Layout({
   activeScreen: ScreenId;
   onSelectScreen: (id: ScreenId) => void;
   mode: string;
+  selectedMode: TradingMode;
+  onSelectMode: (m: TradingMode) => void;
   killSwitchActive: boolean;
   dataSource: string;
   wsConnected: boolean;
@@ -129,12 +133,33 @@ export function Layout({
             </select>
             <div className="rounded-md border px-2.5 py-1 text-xs font-bold tracking-wider shadow-sm"
               style={{
-                borderColor: killSwitchActive ? "#f43f5e" : "#38bdf8",
-                backgroundColor: killSwitchActive ? "rgba(244,63,94,0.18)" : "rgba(56,189,248,0.15)",
-                color: killSwitchActive ? "#fda4af" : "#7dd3fc",
+                borderColor: killSwitchActive ? "#f43f5e" : selectedMode === "PAPER_RESEARCH" ? "#a855f7" : "#38bdf8",
+                backgroundColor: killSwitchActive ? "rgba(244,63,94,0.18)" : selectedMode === "PAPER_RESEARCH" ? "rgba(168,85,247,0.16)" : "rgba(56,189,248,0.15)",
+                color: killSwitchActive ? "#fda4af" : selectedMode === "PAPER_RESEARCH" ? "#d8b4fe" : "#7dd3fc",
               }}
             >
-              {killSwitchActive ? "HALTED — KILL SWITCH ACTIVE" : `${mode} TRADING`}
+              {killSwitchActive
+                ? "HALTED — KILL SWITCH ACTIVE"
+                : selectedMode === "PAPER_RESEARCH"
+                  ? "PAPER_RESEARCH"
+                  : selectedMode === "DEMO"
+                    ? "DEMO / SANDBOX"
+                    : `${mode} TRADING`}
+            </div>
+            <div className="flex items-center rounded-md border border-terminal-border bg-terminal-card p-0.5 text-[10px]" aria-label="Trading mode selector">
+              {(["PAPER_RESEARCH", "PAPER", "DEMO"] as TradingMode[]).map((m) => (
+                <button
+                  key={m}
+                  onClick={() => onSelectMode(m)}
+                  className={`rounded px-2 py-0.5 font-semibold transition ${
+                    selectedMode === m
+                      ? "bg-sky-500 text-slate-950"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  {m === "PAPER_RESEARCH" ? "RESEARCH" : m}
+                </button>
+              ))}
             </div>
             <DataStatusBadge status={dataSource} />
             <Badge variant="neutral">MARKET: {marketStatus}</Badge>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, safeFetchJson } from "../lib/api";
-import type { HealthDetailResponse, LiveReadiness, StrategyItem } from "../types/api";
+import type { HealthDetailResponse, LivePaperSnapshot, LiveReadiness, StrategyItem, TradingMode } from "../types/api";
+import { LivePaperTradingPanel } from "../components/LivePaperTradingPanel";
 import { Badge, EmptyState, Panel } from "../components/ui";
 
 export function SignalsScreen() {
@@ -23,45 +24,92 @@ export function SignalsScreen() {
   );
 }
 
-export function PositionsScreen() {
-  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
-  useEffect(() => { api.getPositions().then((r) => setItems(r.items)).catch(() => {}); }, []);
+export function PositionsScreen({
+  selectedMode,
+  livePaper,
+  onSelectMode,
+  onRefresh,
+}: {
+  selectedMode: TradingMode;
+  livePaper: LivePaperSnapshot | null;
+  onSelectMode: (m: TradingMode) => void;
+  onRefresh: () => void;
+}) {
   return (
-    <Panel title="Active Positions" subtitle="Maximum 1 simultaneous long CE/PE intraday position enforced">
+    <LivePaperTradingPanel
+      snapshot={livePaper}
+      selectedMode={selectedMode}
+      onSelectMode={onSelectMode}
+      onRefresh={onRefresh}
+    />
+  );
+}
+
+export function OrdersScreen({ selectedMode }: { selectedMode: TradingMode }) {
+  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  useEffect(() => {
+    api.getOrders(selectedMode).then((r) => setItems(r.items)).catch(() => {});
+  }, [selectedMode]);
+  return (
+    <Panel title={`Order Book (${selectedMode})`} subtitle="Idempotent order ledger with partial fill and unknown-status safety tracking">
       {items.length === 0 ? (
-        <EmptyState title="No active positions" description="You have 0 open option positions in conservative PAPER mode. Check the Paper Trading tab for isolated PAPER_RESEARCH positions." />
+        <EmptyState title={`No ${selectedMode} orders recorded`} description="No orders have been submitted in this isolated ledger. Live execution is strictly disabled." />
       ) : (
-        <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[760px] text-left text-xs">
+            <thead className="border-b border-terminal-border text-terminal-muted">
+              <tr>
+                <th className="py-2 pr-3">ID</th>
+                <th className="py-2 pr-3">Symbol</th>
+                <th className="py-2 pr-3">Side</th>
+                <th className="py-2 pr-3">Qty</th>
+                <th className="py-2 pr-3">Price</th>
+                <th className="py-2 pr-3">SL</th>
+                <th className="py-2 pr-3">Status</th>
+                <th className="py-2 pr-3">Source</th>
+                <th className="py-2">Created</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-terminal-border/60">
+              {items.map((o) => (
+                <tr key={String(o.id)}>
+                  <td className="py-2 pr-3 font-mono text-[11px]">{String(o.id)}</td>
+                  <td className="py-2 pr-3 font-medium whitespace-nowrap">{String(o.trading_symbol)}</td>
+                  <td className="py-2 pr-3"><Badge variant="good">{String(o.side)}</Badge></td>
+                  <td className="py-2 pr-3 tabular-nums">{String(o.quantity)}</td>
+                  <td className="py-2 pr-3 tabular-nums">₹{Number(o.price ?? 0).toFixed(2)}</td>
+                  <td className="py-2 pr-3 tabular-nums">{o.stop_loss ? `₹${Number(o.stop_loss).toFixed(2)}` : "—"}</td>
+                  <td className="py-2 pr-3"><Badge>{String(o.status)}</Badge></td>
+                  <td className="py-2 pr-3 text-[11px] text-slate-400">{String(o.data_source)}</td>
+                  <td className="py-2 text-[11px] text-slate-400 whitespace-nowrap">{String(o.created_at).slice(0, 19).replace("T", " ")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </Panel>
   );
 }
 
-export function OrdersScreen() {
-  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
-  useEffect(() => { api.getOrders().then((r) => setItems(r.items)).catch(() => {}); }, []);
+export function TradesScreen({
+  selectedMode,
+  livePaper,
+  onSelectMode,
+  onRefresh,
+}: {
+  selectedMode: TradingMode;
+  livePaper: LivePaperSnapshot | null;
+  onSelectMode: (m: TradingMode) => void;
+  onRefresh: () => void;
+}) {
   return (
-    <Panel title="Order Book" subtitle="Idempotent order ledger with partial fill and unknown-status safety tracking">
-      {items.length === 0 ? (
-        <EmptyState title="No orders recorded" description="No simulated or live orders have been submitted. Live execution is strictly disabled." />
-      ) : (
-        <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
-      )}
-    </Panel>
-  );
-}
-
-export function TradesScreen() {
-  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
-  useEffect(() => { api.getTrades().then((r) => setItems(r.items)).catch(() => {}); }, []);
-  return (
-    <Panel title="Trade History" subtitle="Closed trades tagged by verification status (VERIFIED / SIMULATED / UNVERIFIED)">
-      {items.length === 0 ? (
-        <EmptyState title="No closed trades yet" description="No trades have been executed. Historical trade P&L is never fabricated." />
-      ) : (
-        <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
-      )}
-    </Panel>
+    <LivePaperTradingPanel
+      snapshot={livePaper}
+      selectedMode={selectedMode}
+      onSelectMode={onSelectMode}
+      onRefresh={onRefresh}
+    />
   );
 }
 

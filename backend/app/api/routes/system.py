@@ -2,15 +2,19 @@
 
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import get_settings
+from backend.app.db.backup import DEFAULT_BACKUP_DIR, create_ledger_backup, list_backups, restore_ledger_backup
 from backend.app.db.models import AuditLog, BrokerConfig, CapitalLedger, Position, SystemLog, SystemSetting, Trade
 from backend.app.db.session import get_db
 from backend.app.schemas.api import KillSwitchRequest, ModeChangeRequest, RiskConfigUpdate, SettingUpdateRequest
 from backend.app.api.routes.market import get_verified_market_status
+from backend.app.engines.paper_research import build_live_paper_snapshot
 from backend.app.engines.upstox_market_data import feed_manager
 from backend.app.services.audit_service import write_audit, write_notification, write_risk_event, write_system_log
 from backend.app.services.risk_service import evaluate_live_readiness, get_risk_config, get_setting, set_setting
@@ -54,63 +58,66 @@ def health(db: Session = Depends(get_db)):
 
 
 @router.get("/overview")
-def overview(db: Session = Depends(get_db)):
-    settings = get_settings()
-    current_capital = _compute_capital_balance(db)
-    starting_capital = float(get_setting(db, "initial_capital_inr", settings.initial_capital_inr))
-    active_positions = db.query(Position).filter(Position.mode == "PAPER", Position.status == "OPEN").all()
-    deployed = round(sum(float(p.deployed_capital) for p in active_positions), 2)
-    unrealized_pnl = round(sum(float(p.unrealized_pnl) for p in active_positions), 2)
-    available_balance = round(max(0.0, current_capital - deployed), 2)
-
-    trades = db.query(Trade).filter(Trade.mode == "PAPER").all()
-    total_trades = len(trades)
-    realized_pnl = round(sum(float(t.net_pnl) for t in trades), 2)
-    gross_profit = sum(float(t.net_pnl) for t in trades if t.net_pnl > 0)
-    gross_loss = abs(sum(float(t.net_pnl) for t in trades if t.net_pnl < 0))
-    wins = sum(1 for t in trades if t.net_pnl > 0)
-
-    win_rate = round((wins / total_trades) * 100, 2) if total_trades > 0 else None
-    profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else None
-    peak = starting_capital
-    eq = starting_capital
-    dd_pct = 0.0
-    for t in sorted(trades, key=lambda x: x.exit_ts):
-        eq += float(t.net_pnl)
-        peak = max(peak, eq)
-        if peak > 0:
-            dd_pct = max(dd_pct, (peak - eq) / peak * 100.0)
-    max_drawdown = None if total_trades == 0 else round(dd_pct, 2)
-
-    today_utc = datetime.now(timezone.utc).date()
-    today_pnl = round(
-        sum(float(t.net_pnl) for t in trades if t.exit_ts.date() == today_utc) + unrealized_pnl,
-        2,
-    )
-
+def overview(
+    mode: str = Query(default="PAPER_RESEARCH", pattern="^(PAPER_RESEARCH|PAPER|DEMO)$"),
+    db: Session = Depends(get_db),
+):
+    snap = build_live_paper_snapshot(db, mode)
+    s = snap["summary"]
+    cfg = snap["config"]
     brokers = db.query(BrokerConfig).all()
     connected_live_brokers = [b.display_name for b in brokers if b.connection_status == "CONNECTED_VERIFIED"]
     kill_active = bool(get_setting(db, "kill_switch_active", False))
-    mode = str(get_setting(db, "trading_mode", "PAPER"))
     wl = feed_manager.get_watchlist()
     max_age = max(
         (i["data_age_seconds"] for i in wl["items"] if i.get("data_age_seconds") is not None),
         default=None,
     )
+    trades = snap["all_trades"]
+    base_risk = get_risk_config(db)
+    if mode == "PAPER_RESEARCH":
+        risk_payload = {
+            **base_risk,
+            "initial_capital_inr": cfg["initial_virtual_capital_inr"],
+            "max_risk_per_trade_inr": None,
+            "max_daily_loss_inr": None,
+            "max_trades_per_day": None,
+            "signal_based_unlimited": True,
+            "max_simultaneous_positions": cfg["max_simultaneous_positions"],
+            "intraday_squareoff_time_ist": cfg["mandatory_eod_squareoff_ist"],
+            "options_buying_only": True,
+            "badge": cfg["badge"],
+        }
+    else:
+        risk_payload = {
+            **base_risk,
+            "initial_capital_inr": s["starting_capital"],
+            "signal_based_unlimited": False,
+        }
 
     return {
+        "selected_mode": mode,
         "cards": {
-            "current_capital": current_capital,
-            "starting_capital": starting_capital,
-            "todays_pnl": today_pnl,
-            "total_pnl": round(realized_pnl + unrealized_pnl, 2),
-            "available_balance": available_balance,
-            "deployed_capital": deployed,
-            "active_positions": len(active_positions),
-            "win_rate_pct": win_rate,
-            "max_drawdown_pct": max_drawdown,
-            "profit_factor": profit_factor,
-            "total_trades": total_trades,
+            "current_capital": s["current_capital"],
+            "starting_capital": s["starting_capital"],
+            "todays_pnl": s["todays_pnl"],
+            "realized_pnl": s["realized_pnl"],
+            "unrealized_pnl": s["unrealized_pnl"],
+            "unrealized_gross_pnl": s["unrealized_gross_pnl"],
+            "total_charges": s["total_charges"],
+            "total_pnl": s["total_net_pnl"],
+            "available_balance": s["available_capital"],
+            "deployed_capital": s["invested_capital"],
+            "active_positions": s["open_positions"],
+            "trades_today": s["trades_today"],
+            "winning_trades": s["winning_trades"],
+            "losing_trades": s["losing_trades"],
+            "win_rate_pct": s["win_rate_pct"],
+            "max_drawdown_pct": s["max_drawdown_pct"],
+            "profit_factor": s["net_profit_factor"],
+            "gross_profit_factor": s["gross_profit_factor"],
+            "net_profit_factor": s["net_profit_factor"],
+            "total_trades": s["total_trades"],
             "market_status": get_verified_market_status(),
             "broker_connection_status": (
                 "UPSTOX_READ_ONLY (WS CONNECTED)"
@@ -131,12 +138,12 @@ def overview(db: Session = Depends(get_db)):
             "kill_switch_active": kill_active,
         },
         "verification_summary": {
-            "verified_trades": sum(1 for t in trades if t.verification_status == "VERIFIED"),
-            "simulated_trades": sum(1 for t in trades if t.verification_status == "SIMULATED"),
-            "unverified_trades": sum(1 for t in trades if t.verification_status == "UNVERIFIED"),
-            "note": "No verified or backtested trades recorded yet." if total_trades == 0 else "Metrics segmented by verification status.",
+            "verified_trades": sum(1 for t in trades if t["verification_status"] in ("VERIFIED", "UPSTOX_V2_REST", "UPSTOX_V3_WS")),
+            "simulated_trades": sum(1 for t in trades if t["verification_status"] == "SIMULATED"),
+            "unverified_trades": sum(1 for t in trades if t["verification_status"] == "UNVERIFIED"),
+            "note": f"Isolated {mode} ledger summary." if trades else f"No closed trades recorded in {mode} ledger yet.",
         },
-        "risk_config": get_risk_config(db),
+        "risk_config": risk_payload,
         "live_readiness": evaluate_live_readiness(db),
     }
 
@@ -338,6 +345,51 @@ def list_logs(
             for r in rows
         ]
     }
+
+
+class RestoreBackupRequest(BaseModel):
+    file: str = Field(min_length=5, max_length=120)
+
+
+@router.get("/backups")
+def get_backups(db: Session = Depends(get_db)):
+    dialect = db.bind.dialect.name if db.bind else "unknown"
+    is_sqlite = dialect == "sqlite"
+    return {
+        "database_dialect": dialect,
+        "durable_postgres_active": dialect == "postgresql",
+        "persistence_note": (
+            "Managed PostgreSQL active — data persists across deployments and restarts."
+            if not is_sqlite
+            else "SQLite active. On Render Free tier, local disk is ephemeral across redeploys; set DATABASE_URL to a managed PostgreSQL URL for durable persistence."
+        ),
+        "items": list_backups(DEFAULT_BACKUP_DIR),
+    }
+
+
+@router.post("/backups/create")
+def create_backup_route(db: Session = Depends(get_db)):
+    info = create_ledger_backup(db, DEFAULT_BACKUP_DIR)
+    write_audit(db, action="LEDGER_BACKUP_CREATED", resource=info["file"], status="OK", details=info["counts"])
+    db.commit()
+    return info
+
+
+@router.post("/backups/restore")
+def restore_backup_route(payload: RestoreBackupRequest, db: Session = Depends(get_db)):
+    # Strict path traversal guard: allow ONLY basename inside DEFAULT_BACKUP_DIR.
+    safe_name = Path(payload.file).name
+    if safe_name != payload.file or not safe_name.startswith("trading_backup_") or not safe_name.endswith(".json"):
+        raise HTTPException(status_code=400, detail="Invalid backup filename.")
+    target = (DEFAULT_BACKUP_DIR / safe_name).resolve()
+    if target.parent != DEFAULT_BACKUP_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Backup path outside backup directory is forbidden.")
+    if not target.exists():
+        raise HTTPException(status_code=404, detail=f"Backup file not found: {safe_name}")
+    result = restore_ledger_backup(db, target)
+    write_audit(db, action="LEDGER_BACKUP_RESTORED", resource=safe_name, status="OK", details=result["restored"])
+    db.commit()
+    return result
 
 
 @router.get("/audit-logs")

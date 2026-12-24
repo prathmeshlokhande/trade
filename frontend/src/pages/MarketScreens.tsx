@@ -3,13 +3,16 @@ import { api } from "../lib/api";
 import type {
   CandleOverlays,
   CandlePoint,
+  LivePaperSnapshot,
   OptionChainResponse,
   OverviewData,
   ScreenId,
   StatusCardsResponse,
+  TradingMode,
   WatchQuote,
 } from "../types/api";
 import { CandlestickChart } from "../components/CandlestickChart";
+import { LivePaperTradingPanel } from "../components/LivePaperTradingPanel";
 import { Badge, DataStatusBadge, EmptyState, formatINR, KpiCard, Panel, SimulatedNotice } from "../components/ui";
 
 function fmtNum(v: number | null | undefined, digits = 2): string {
@@ -33,11 +36,19 @@ function fmtTs(ts: string | null | undefined): string {
 
 export function OverviewScreen({
   overview,
+  livePaper,
+  selectedMode,
+  onSelectMode,
+  onRefresh,
   quotes,
   statusCards,
   onNavigate,
 }: {
   overview: OverviewData | null;
+  livePaper: LivePaperSnapshot | null;
+  selectedMode: TradingMode;
+  onSelectMode: (m: TradingMode) => void;
+  onRefresh: () => void;
   quotes: WatchQuote[];
   statusCards: StatusCardsResponse | null;
   onNavigate: (s: ScreenId) => void;
@@ -129,19 +140,32 @@ export function OverviewScreen({
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        <KpiCard label="Current Capital" value={formatINR(c.current_capital)} sub={`Start: ${formatINR(c.starting_capital)}`} tone="info" />
-        <KpiCard label="Today's P&L" value={formatINR(c.todays_pnl)} sub="Intraday net (realized + unrealized)" tone={c.todays_pnl >= 0 ? "good" : "bad"} />
-        <KpiCard label="Total P&L" value={formatINR(c.total_pnl)} sub={`${c.total_trades} closed trades`} tone={c.total_pnl >= 0 ? "good" : "bad"} />
+        <KpiCard label="Current Capital" value={formatINR(c.current_capital)} sub={`${selectedMode} • Start: ${formatINR(c.starting_capital)}`} tone="info" />
+        <KpiCard label="Today's P&L" value={formatINR(c.todays_pnl)} sub="Realized + est. unrealized" tone={c.todays_pnl >= 0 ? "good" : "bad"} />
+        <KpiCard label="Total P&L" value={formatINR(c.total_pnl)} sub={`${c.total_trades} closed • ${c.active_positions} open`} tone={c.total_pnl >= 0 ? "good" : "bad"} />
         <KpiCard label="Available Balance" value={formatINR(c.available_balance)} sub={`Deployed: ${formatINR(c.deployed_capital)}`} />
         <KpiCard label="Active Positions" value={String(c.active_positions)} sub={`Max allowed: ${overview.risk_config.max_simultaneous_positions}`} />
-        <KpiCard label="Win Rate" value={c.win_rate_pct !== null ? `${c.win_rate_pct}%` : "N/A"} sub="Verified/recorded trades" />
-        <KpiCard label="Maximum Drawdown" value={c.max_drawdown_pct !== null ? `${c.max_drawdown_pct}%` : "N/A"} sub="Calculated from ledger" />
-        <KpiCard label="Profit Factor" value={c.profit_factor !== null ? String(c.profit_factor) : "N/A"} sub="Requires wins & losses" />
+        <KpiCard label="Win Rate" value={c.win_rate_pct !== null ? `${c.win_rate_pct}%` : "N/A"} sub={`${c.winning_trades ?? 0}W / ${c.losing_trades ?? 0}L`} />
+        <KpiCard label="Maximum Drawdown" value={c.max_drawdown_pct !== null ? `${c.max_drawdown_pct}%` : "N/A"} sub={`Mode: ${selectedMode}`} />
+        <KpiCard
+          label="Profit Factor (Net)"
+          value={c.profit_factor !== null ? String(c.profit_factor) : "N/A"}
+          sub={`Gross PF: ${c.gross_profit_factor !== null && c.gross_profit_factor !== undefined ? c.gross_profit_factor : "N/A"}`}
+        />
         <KpiCard label="Market Status" value={c.market_status.status} sub={c.market_status.session_hours} tone={c.market_status.is_open ? "good" : "warn"} />
         <KpiCard label="Broker Connection" value={c.broker_connection_status.split(" ")[0]} sub={c.broker_connection_status} tone={wsH?.connected ? "good" : "warn"} />
         <KpiCard label="Data Freshness" value={c.data_freshness.label} sub={`Age: ${c.data_freshness.staleness_seconds !== null ? `${c.data_freshness.staleness_seconds}s` : "N/A"}`} tone={c.data_freshness.is_live_data ? "good" : c.data_freshness.label === "DELAYED" ? "info" : "bad"} />
         <KpiCard label="Operating Mode" value={c.operating_mode} sub={c.kill_switch_active ? "Emergency halt engaged" : "Live trading locked OFF"} tone={c.kill_switch_active ? "bad" : "info"} />
       </div>
+
+      {/* Real-Time LIVE PAPER TRADING Section (all 4 subsections + 20 open-trade fields) */}
+      <LivePaperTradingPanel
+        snapshot={livePaper}
+        selectedMode={selectedMode}
+        onSelectMode={onSelectMode}
+        onRefresh={onRefresh}
+        compact
+      />
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <Panel
@@ -181,15 +205,33 @@ export function OverviewScreen({
         </Panel>
 
         <Panel
-          title="Risk Guard Snapshot"
-          subtitle="Active capital protection policy"
+          title={`Risk Guard Snapshot (${selectedMode})`}
+          subtitle={selectedMode === "PAPER_RESEARCH" ? "Unrestricted research policy (LIVE still hard-locked)" : "Active capital protection policy"}
           right={<button onClick={() => onNavigate("risk")} className="text-xs text-sky-400 hover:underline">Manage Risk</button>}
         >
           <dl className="space-y-2 text-xs">
-            <div className="flex justify-between"><dt className="text-terminal-muted">Max Risk / Trade</dt><dd className="font-semibold tabular-nums">{formatINR(overview.risk_config.max_risk_per_trade_inr)}</dd></div>
-            <div className="flex justify-between"><dt className="text-terminal-muted">Max Daily Loss</dt><dd className="font-semibold tabular-nums">{formatINR(overview.risk_config.max_daily_loss_inr)}</dd></div>
-            <div className="flex justify-between"><dt className="text-terminal-muted">Max Trades / Day</dt><dd className="font-semibold tabular-nums">{overview.risk_config.max_trades_per_day}</dd></div>
-            <div className="flex justify-between"><dt className="text-terminal-muted">Min Net R:R</dt><dd className="font-semibold tabular-nums">1 : {overview.risk_config.min_risk_reward_ratio}</dd></div>
+            <div className="flex justify-between">
+              <dt className="text-terminal-muted">Max Risk / Trade</dt>
+              <dd className="font-semibold tabular-nums">
+                {overview.risk_config.max_risk_per_trade_inr !== null ? formatINR(overview.risk_config.max_risk_per_trade_inr) : <Badge variant="simulated">DISABLED</Badge>}
+              </dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-terminal-muted">Max Daily Loss</dt>
+              <dd className="font-semibold tabular-nums">
+                {overview.risk_config.max_daily_loss_inr !== null ? formatINR(overview.risk_config.max_daily_loss_inr) : <Badge variant="simulated">DISABLED</Badge>}
+              </dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-terminal-muted">Max Trades / Day</dt>
+              <dd className="font-semibold tabular-nums">
+                {overview.risk_config.max_trades_per_day !== null ? overview.risk_config.max_trades_per_day : <Badge variant="paper">UNLIMITED</Badge>}
+              </dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-terminal-muted">Max Open Positions</dt>
+              <dd className="font-semibold tabular-nums">{overview.risk_config.max_simultaneous_positions}</dd>
+            </div>
             <div className="flex justify-between"><dt className="text-terminal-muted">Options Buying Only</dt><dd><Badge variant="good">ENFORCED</Badge></dd></div>
             <div className="flex justify-between"><dt className="text-terminal-muted">Auto Square-off (IST)</dt><dd className="font-semibold tabular-nums">{overview.risk_config.intraday_squareoff_time_ist}</dd></div>
             <div className="flex justify-between"><dt className="text-terminal-muted">Kill Switch</dt><dd><Badge variant={overview.risk_config.kill_switch_active ? "bad" : "good"}>{overview.risk_config.kill_switch_active ? "ACTIVE" : "READY"}</Badge></dd></div>

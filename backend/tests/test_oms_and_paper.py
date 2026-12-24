@@ -232,7 +232,8 @@ def test_paper_trading_full_lifecycle_and_guards(db_session):
 def test_schema_migrations_idempotent(test_db_engine):
     first = run_migrations(test_db_engine)
     second = run_migrations(test_db_engine)
-    assert len(first) == 2
+    assert len(first) == 3
+    assert "003_position_live_telemetry" in first
     assert second == []
 
 

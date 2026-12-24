@@ -20,8 +20,11 @@ def test_overview_returns_12_kpis_without_fabricated_metrics(client):
     assert cards["win_rate_pct"] is None
     assert cards["profit_factor"] is None
     assert cards["max_drawdown_pct"] is None
-    assert cards["operating_mode"] == "PAPER"
+    assert cards["operating_mode"] == "PAPER_RESEARCH"
     assert cards["data_freshness"]["is_live_data"] is False
+
+    paper_cards = client.get("/api/v1/system/overview?mode=PAPER").json()["cards"]
+    assert paper_cards["operating_mode"] == "PAPER"
 
 
 def test_live_trading_activation_blocked_with_403(client):

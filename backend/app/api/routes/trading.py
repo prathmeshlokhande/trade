@@ -7,9 +7,19 @@ from sqlalchemy.orm import Session
 
 from backend.app.db.models import Order, Position, RiskEvent, Signal, Trade
 from backend.app.db.session import get_db
+from backend.app.engines.paper_research import build_live_paper_snapshot
 from backend.app.services.risk_service import evaluate_live_readiness
 
 router = APIRouter(prefix="/api/v1/trading", tags=["trading"])
+
+
+@router.get("/live-paper")
+def live_paper(
+    mode: str = Query(default="PAPER_RESEARCH", pattern="^(PAPER_RESEARCH|PAPER|DEMO)$"),
+    db: Session = Depends(get_db),
+):
+    """Unified real-time live paper trading payload with all 20 open-trade fields & reconciled P&L."""
+    return build_live_paper_snapshot(db, mode)
 
 
 @router.get("/signals")
@@ -41,27 +51,37 @@ def list_signals(db: Session = Depends(get_db)):
 
 
 @router.get("/positions")
-def list_positions(db: Session = Depends(get_db)):
-    rows = db.query(Position).order_by(desc(Position.id)).all()
+def list_positions(
+    mode: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    q = db.query(Position)
+    if mode and mode.upper() != "ALL":
+        q = q.filter(Position.mode == mode.upper())
+    rows = q.order_by(desc(Position.id)).all()
     return {
         "items": [
             {
                 "id": r.id,
                 "mode": r.mode,
+                "strategy_code": r.strategy_code or "EMA50_ENGULFING",
                 "trading_symbol": r.trading_symbol,
                 "option_type": r.option_type,
                 "strike": r.strike,
                 "expiry_date": r.expiry_date,
+                "lot_size": r.lot_size or r.quantity,
                 "quantity": r.quantity,
                 "avg_entry_price": r.avg_entry_price,
                 "current_price": r.current_price,
                 "stop_loss": r.stop_loss,
                 "trailing_stop": r.trailing_stop,
-                "target_price": r.target_price,
+                "target_price": r.target_price if (r.target_price and r.target_price > 0) else None,
                 "deployed_capital": r.deployed_capital,
                 "unrealized_pnl": r.unrealized_pnl,
+                "verification_status": r.verification_status or "UPSTOX_V2_REST",
                 "status": r.status,
                 "opened_at": r.opened_at.isoformat(),
+                "closed_at": r.closed_at.isoformat() if r.closed_at else None,
             }
             for r in rows
         ]
@@ -69,8 +89,14 @@ def list_positions(db: Session = Depends(get_db)):
 
 
 @router.get("/orders")
-def list_orders(db: Session = Depends(get_db)):
-    rows = db.query(Order).order_by(desc(Order.id)).limit(200).all()
+def list_orders(
+    mode: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    q = db.query(Order)
+    if mode and mode.upper() != "ALL":
+        q = q.filter(Order.mode == mode.upper())
+    rows = q.order_by(desc(Order.id)).limit(200).all()
     return {
         "items": [
             {
@@ -96,8 +122,14 @@ def list_orders(db: Session = Depends(get_db)):
 
 
 @router.get("/trades")
-def list_trades(db: Session = Depends(get_db)):
-    rows = db.query(Trade).order_by(desc(Trade.id)).limit(200).all()
+def list_trades(
+    mode: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    q = db.query(Trade)
+    if mode and mode.upper() != "ALL":
+        q = q.filter(Trade.mode == mode.upper())
+    rows = q.order_by(desc(Trade.id)).limit(500).all()
     return {
         "items": [
             {

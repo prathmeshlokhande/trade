@@ -20,8 +20,17 @@ def _ensure_sqlite_dir(database_url: str) -> None:
             Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
 
 
+def _normalize_database_url(url: str) -> str:
+    """Auto-normalize Render/Neon/Supabase postgres:// URLs for SQLAlchemy + psycopg3."""
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://") and "+psycopg" not in url:
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
 def create_db_engine(database_url: str | None = None):
-    url = database_url or get_settings().database_url
+    url = _normalize_database_url(database_url or get_settings().database_url)
     _ensure_sqlite_dir(url)
 
     connect_args = {}

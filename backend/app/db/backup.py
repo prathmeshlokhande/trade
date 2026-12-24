@@ -1,0 +1,269 @@
+"""Automatic JSON Backup & Safe Restore Engine for all 3 ledgers (PAPER, PAPER_RESEARCH, DEMO).
+
+Preserves historical trades, positions, orders, and capital ledger entries across restarts
+and provides verified round-trip backup restoration.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from typing import Any
+from sqlalchemy.orm import Session
+
+from backend.app.db.models import CapitalLedger, Instrument, Order, Position, Trade
+
+DEFAULT_BACKUP_DIR = Path("backups")
+
+
+def _parse_dt(val: str | None) -> datetime | None:
+    if not val:
+        return None
+    dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _norm_ts(dt: datetime) -> str:
+    utc_dt = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return utc_dt.replace(microsecond=0).isoformat()
+
+
+def create_ledger_backup(db: Session, backup_dir: Path | str = DEFAULT_BACKUP_DIR) -> dict[str, Any]:
+    """Snapshot all capital_ledger, orders, positions, and trades without modifying DB."""
+    out_dir = Path(backup_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = out_dir / f"trading_backup_{ts_slug}.json"
+
+    inst_map = {i.id: i.symbol for i in db.query(Instrument).all()}
+    payload = {
+        "schema_version": "1.0",
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "capital_ledger": [
+            {
+                "reference_id": r.reference_id,
+                "entry_type": r.entry_type,
+                "amount": float(r.amount),
+                "balance_after": float(r.balance_after),
+                "mode": r.mode,
+                "description": r.description,
+                "verification_status": r.verification_status,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in db.query(CapitalLedger).order_by(CapitalLedger.id).all()
+        ],
+        "orders": [
+            {
+                "idempotency_key": o.idempotency_key,
+                "symbol": inst_map.get(o.instrument_id, "NIFTY"),
+                "mode": o.mode,
+                "trading_symbol": o.trading_symbol,
+                "side": o.side,
+                "order_type": o.order_type,
+                "quantity": int(o.quantity),
+                "lot_size": int(o.lot_size),
+                "price": float(o.price),
+                "stop_loss": float(o.stop_loss) if o.stop_loss is not None else None,
+                "target_price": float(o.target_price) if o.target_price is not None else None,
+                "status": o.status,
+                "broker_order_id": o.broker_order_id,
+                "data_source": o.data_source,
+                "created_at": o.created_at.isoformat(),
+            }
+            for o in db.query(Order).order_by(Order.id).all()
+        ],
+        "positions": [
+            {
+                "symbol": inst_map.get(p.instrument_id, "NIFTY"),
+                "mode": p.mode,
+                "trading_symbol": p.trading_symbol,
+                "option_type": p.option_type,
+                "strike": float(p.strike),
+                "expiry_date": p.expiry_date,
+                "quantity": int(p.quantity),
+                "lot_size": int(p.lot_size) if p.lot_size else None,
+                "strategy_code": p.strategy_code,
+                "verification_status": p.verification_status,
+                "avg_entry_price": float(p.avg_entry_price),
+                "current_price": float(p.current_price),
+                "stop_loss": float(p.stop_loss),
+                "trailing_stop": float(p.trailing_stop) if p.trailing_stop is not None else None,
+                "target_price": float(p.target_price),
+                "deployed_capital": float(p.deployed_capital),
+                "unrealized_pnl": float(p.unrealized_pnl),
+                "status": p.status,
+                "opened_at": p.opened_at.isoformat(),
+                "closed_at": p.closed_at.isoformat() if p.closed_at else None,
+            }
+            for p in db.query(Position).order_by(Position.id).all()
+        ],
+        "trades": [
+            {
+                "symbol": inst_map.get(t.instrument_id, "NIFTY"),
+                "mode": t.mode,
+                "strategy_code": t.strategy_code,
+                "trading_symbol": t.trading_symbol,
+                "option_type": t.option_type,
+                "strike": float(t.strike),
+                "expiry_date": t.expiry_date,
+                "quantity": int(t.quantity),
+                "entry_price": float(t.entry_price),
+                "exit_price": float(t.exit_price),
+                "gross_pnl": float(t.gross_pnl),
+                "total_charges": float(t.total_charges),
+                "net_pnl": float(t.net_pnl),
+                "exit_reason": t.exit_reason,
+                "verification_status": t.verification_status,
+                "entry_ts": t.entry_ts.isoformat(),
+                "exit_ts": t.exit_ts.isoformat(),
+            }
+            for t in db.query(Trade).order_by(Trade.id).all()
+        ],
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return {
+        "file": path.name,
+        "path": str(path),
+        "created_at_utc": payload["created_at_utc"],
+        "counts": {
+            "capital_ledger": len(payload["capital_ledger"]),
+            "orders": len(payload["orders"]),
+            "positions": len(payload["positions"]),
+            "trades": len(payload["trades"]),
+        },
+    }
+
+
+def list_backups(backup_dir: Path | str = DEFAULT_BACKUP_DIR) -> list[dict[str, Any]]:
+    out_dir = Path(backup_dir)
+    if not out_dir.exists():
+        return []
+    files = sorted(out_dir.glob("trading_backup_*.json"), reverse=True)
+    return [
+        {"file": f.name, "size_bytes": f.stat().st_size, "modified_utc": datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc).isoformat()}
+        for f in files[:30]
+    ]
+
+
+def restore_ledger_backup(db: Session, backup_path: Path | str) -> dict[str, Any]:
+    """Idempotently restore missing ledger, order, position, and trade rows (never deletes existing data!)."""
+    path = Path(backup_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Backup file not found: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    inst_by_sym = {i.symbol.upper(): i.id for i in db.query(Instrument).all()}
+    default_inst_id = next(iter(inst_by_sym.values()), None)
+    if default_inst_id is None:
+        raise RuntimeError("Instruments table is empty; seed database before restoring backup.")
+
+    restored = {"capital_ledger": 0, "orders": 0, "positions": 0, "trades": 0}
+
+    existing_refs = {(r.mode, r.reference_id) for r in db.query(CapitalLedger).all() if r.reference_id}
+    for r in data.get("capital_ledger", []):
+        key = (r["mode"], r.get("reference_id"))
+        if key[1] and key in existing_refs:
+            continue
+        db.add(
+            CapitalLedger(
+                reference_id=r.get("reference_id"),
+                entry_type=r["entry_type"],
+                amount=r["amount"],
+                balance_after=r["balance_after"],
+                mode=r["mode"],
+                description=r["description"],
+                verification_status=r["verification_status"],
+                created_at=_parse_dt(r.get("created_at")) or datetime.now(timezone.utc),
+            )
+        )
+        restored["capital_ledger"] += 1
+
+    existing_idem = {o.idempotency_key for o in db.query(Order).all()}
+    for o in data.get("orders", []):
+        if o["idempotency_key"] in existing_idem:
+            continue
+        db.add(
+            Order(
+                idempotency_key=o["idempotency_key"],
+                instrument_id=inst_by_sym.get(str(o.get("symbol", "")).upper(), default_inst_id),
+                mode=o["mode"],
+                trading_symbol=o["trading_symbol"],
+                side=o["side"],
+                order_type=o.get("order_type", "LIMIT"),
+                quantity=o["quantity"],
+                lot_size=o["lot_size"],
+                price=o["price"],
+                stop_loss=o.get("stop_loss"),
+                target_price=o.get("target_price"),
+                status=o["status"],
+                broker_order_id=o.get("broker_order_id"),
+                data_source=o.get("data_source", "BACKUP_RESTORE"),
+                created_at=_parse_dt(o.get("created_at")) or datetime.now(timezone.utc),
+            )
+        )
+        restored["orders"] += 1
+
+    existing_trades = {(t.mode, t.trading_symbol, _norm_ts(t.entry_ts), _norm_ts(t.exit_ts)) for t in db.query(Trade).all()}
+    for t in data.get("trades", []):
+        entry_dt = _parse_dt(t.get("entry_ts")) or datetime.now(timezone.utc)
+        exit_dt = _parse_dt(t.get("exit_ts")) or datetime.now(timezone.utc)
+        tkey = (t["mode"], t["trading_symbol"], _norm_ts(entry_dt), _norm_ts(exit_dt))
+        if tkey in existing_trades:
+            continue
+        db.add(
+            Trade(
+                instrument_id=inst_by_sym.get(str(t.get("symbol", "")).upper(), default_inst_id),
+                mode=t["mode"],
+                strategy_code=t["strategy_code"],
+                trading_symbol=t["trading_symbol"],
+                option_type=t["option_type"],
+                strike=t["strike"],
+                expiry_date=t["expiry_date"],
+                quantity=t["quantity"],
+                entry_price=t["entry_price"],
+                exit_price=t["exit_price"],
+                gross_pnl=t["gross_pnl"],
+                total_charges=t["total_charges"],
+                net_pnl=t["net_pnl"],
+                exit_reason=t["exit_reason"],
+                verification_status=t["verification_status"],
+                entry_ts=entry_dt,
+                exit_ts=exit_dt,
+            )
+        )
+        restored["trades"] += 1
+
+    existing_pos = {(p.mode, p.trading_symbol, _norm_ts(p.opened_at)) for p in db.query(Position).all()}
+    for p in data.get("positions", []):
+        open_dt = _parse_dt(p.get("opened_at")) or datetime.now(timezone.utc)
+        pkey = (p["mode"], p["trading_symbol"], _norm_ts(open_dt))
+        if pkey in existing_pos:
+            continue
+        db.add(
+            Position(
+                instrument_id=inst_by_sym.get(str(p.get("symbol", "")).upper(), default_inst_id),
+                mode=p["mode"],
+                trading_symbol=p["trading_symbol"],
+                option_type=p["option_type"],
+                strike=p["strike"],
+                expiry_date=p["expiry_date"],
+                quantity=p["quantity"],
+                lot_size=p.get("lot_size"),
+                strategy_code=p.get("strategy_code"),
+                verification_status=p.get("verification_status"),
+                avg_entry_price=p["avg_entry_price"],
+                current_price=p["current_price"],
+                stop_loss=p["stop_loss"],
+                trailing_stop=p.get("trailing_stop"),
+                target_price=p["target_price"],
+                deployed_capital=p["deployed_capital"],
+                unrealized_pnl=p.get("unrealized_pnl", 0.0),
+                status=p["status"],
+                opened_at=open_dt,
+                closed_at=_parse_dt(p.get("closed_at")),
+            )
+        )
+        restored["positions"] += 1
+
+    db.commit()
+    return {"file": path.name, "restored": restored}

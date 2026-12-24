@@ -13,7 +13,9 @@ from backend.app.api.routes import analytics, demo, engines, integrations, m11_m
 from backend.app.api.ws import router as ws_router
 from backend.app.core.config import get_settings
 from backend.app.core.logging_setup import configure_logging
+from backend.app.db.backup import create_ledger_backup
 from backend.app.db.migrations import run_migrations
+from backend.app.db.models import Trade
 from backend.app.db.seed import seed_database
 from backend.app.db.session import Base, SessionLocal, engine
 from backend.app.engines.auto_trader_loop import start_auto_trader_background_task
@@ -29,6 +31,12 @@ def init_db() -> None:
     db = SessionLocal()
     try:
         seed_database(db)
+        try:
+            if db.query(Trade).count() > 0:
+                create_ledger_backup(db)
+        except Exception:
+            # Never block startup if backup directory is unavailable/read-only.
+            pass
     finally:
         db.close()
 

@@ -259,6 +259,9 @@ def submit_research_entry(
         strike=strike,
         expiry_date=expiry_date,
         quantity=qty,
+        lot_size=qty,
+        strategy_code=strategy_code,
+        verification_status=data_source_label,
         avg_entry_price=entry_price,
         current_price=entry_price,
         stop_loss=technical_stop_loss,
@@ -359,10 +362,12 @@ def tick_research_position(
         pos.unrealized_pnl = 0.0
         pos.closed_at = now
 
+        eff_strategy = pos.strategy_code or strategy_code
+        eff_ver = pos.verification_status or data_source_label
         trade = Trade(
             instrument_id=pos.instrument_id,
             mode=MODE_NAME,
-            strategy_code=strategy_code,
+            strategy_code=eff_strategy,
             trading_symbol=pos.trading_symbol,
             option_type=pos.option_type,
             strike=pos.strike,
@@ -374,7 +379,7 @@ def tick_research_position(
             total_charges=chg["total_all_in_cost"],
             net_pnl=net,
             exit_reason=res["exit_reason"],
-            verification_status=data_source_label,
+            verification_status=eff_ver,
             entry_ts=pos.opened_at,
             exit_ts=now,
         )
@@ -391,7 +396,7 @@ def tick_research_position(
                 mode=MODE_NAME,
                 reference_id=f"PRES-TRD-{trade.id}",
                 description=f"{pos.trading_symbol} exit ({res['exit_reason']} via {exit_method}); gross {gross:+.2f}, cost {chg['total_all_in_cost']:.2f}.",
-                verification_status=data_source_label,
+                verification_status=eff_ver,
             )
         )
         write_system_log(
@@ -421,115 +426,333 @@ def tick_research_position(
     }
 
 
-def get_research_dashboard(db: Session) -> dict:
+def _serialize_open_position(
+    pos: Position,
+    inst_map: dict[int, Instrument],
+    trade_number: int,
+    fallback_source: str,
+    exchange_ts: str | None = None,
+) -> dict:
+    """Serialize an open Position with all 20 required live-paper telemetry fields."""
+    inst = inst_map.get(pos.instrument_id)
+    symbol = inst.symbol if inst else pos.trading_symbol.split(" ")[0]
+    exch = inst.exchange if inst else "NSE"
+    lot_sz = int(pos.lot_size or (inst.lot_size if inst else pos.quantity) or pos.quantity)
+    qty = int(pos.quantity)
+    lots = round(qty / lot_sz, 2) if lot_sz > 0 else 1.0
+    entry_p = float(pos.avg_entry_price)
+    cur_p = float(pos.current_price)
+    unrealized_gross = round((cur_p - entry_p) * qty, 2)
+    chg = calculate_option_round_trip_charges(
+        entry_p,
+        cur_p,
+        qty,
+        exchange=exch,
+        prices_include_spread_slippage=pos.mode != MODE_NAME,
+    )
+    est_charges = round(float(chg["total_all_in_cost"]), 2)
+    est_net = round(unrealized_gross - est_charges, 2)
+    target_val = float(pos.target_price) if (pos.target_price and float(pos.target_price) > 0) else None
+    entry_dt = pos.opened_at if pos.opened_at.tzinfo else pos.opened_at.replace(tzinfo=timezone.utc)
+    return {
+        "id": pos.id,
+        "trade_number": trade_number,
+        "mode": pos.mode,
+        "entry_ts": entry_dt.isoformat(),
+        "entry_ts_ist": entry_dt.astimezone(IST).isoformat(),
+        "strategy_code": pos.strategy_code or "EMA50_ENGULFING",
+        "symbol": symbol,
+        "trading_symbol": pos.trading_symbol,
+        "option_type": pos.option_type,
+        "strike": float(pos.strike),
+        "expiry_date": pos.expiry_date,
+        "lot_size": lot_sz,
+        "quantity": qty,
+        "lots": lots,
+        "entry_price": round(entry_p, 2),
+        "current_price": round(cur_p, 2),
+        "stop_loss": round(float(pos.stop_loss), 2),
+        "initial_stop": round(float(pos.stop_loss), 2),
+        "target_price": round(target_val, 2) if target_val is not None else None,
+        "target_mode": "FIXED" if target_val is not None else "DYNAMIC_TRAILING",
+        "trailing_stop": round(float(pos.trailing_stop if pos.trailing_stop is not None else pos.stop_loss), 2),
+        "deployed_capital": round(float(pos.deployed_capital), 2),
+        "estimated_charges": est_charges,
+        "unrealized_gross_pnl": unrealized_gross,
+        "unrealized_pnl": unrealized_gross,
+        "estimated_net_pnl": est_net,
+        "status": pos.status,
+        "data_source": pos.verification_status or fallback_source,
+        "exchange_timestamp": exchange_ts,
+    }
+
+
+def _serialize_closed_trade(t: Trade, inst_map: dict[int, Instrument], trade_number: int) -> dict:
+    inst = inst_map.get(t.instrument_id)
+    symbol = inst.symbol if inst else t.trading_symbol.split(" ")[0]
+    lot_sz = int(inst.lot_size) if inst and inst.lot_size else int(t.quantity)
+    entry_dt = t.entry_ts if t.entry_ts.tzinfo else t.entry_ts.replace(tzinfo=timezone.utc)
+    exit_dt = t.exit_ts if t.exit_ts.tzinfo else t.exit_ts.replace(tzinfo=timezone.utc)
+    return {
+        "id": t.id,
+        "trade_number": trade_number,
+        "mode": t.mode,
+        "strategy_code": t.strategy_code,
+        "symbol": symbol,
+        "trading_symbol": t.trading_symbol,
+        "option_type": t.option_type,
+        "strike": float(t.strike),
+        "expiry_date": t.expiry_date,
+        "lot_size": lot_sz,
+        "quantity": int(t.quantity),
+        "entry_price": round(float(t.entry_price), 2),
+        "exit_price": round(float(t.exit_price), 2),
+        "gross_pnl": round(float(t.gross_pnl), 2),
+        "total_charges": round(float(t.total_charges), 2),
+        "net_pnl": round(float(t.net_pnl), 2),
+        "exit_reason": t.exit_reason,
+        "verification_status": t.verification_status,
+        "entry_ts": entry_dt.isoformat(),
+        "exit_ts": exit_dt.isoformat(),
+        "entry_ts_ist": entry_dt.astimezone(IST).isoformat(),
+        "exit_ts_ist": exit_dt.astimezone(IST).isoformat(),
+    }
+
+
+def _mode_starting_capital(db: Session, mode: str) -> float:
+    from backend.app.core.config import get_settings
+
+    if mode == MODE_NAME:
+        return INITIAL_CAPITAL
+    init_row = (
+        db.query(CapitalLedger)
+        .filter(CapitalLedger.mode == mode, CapitalLedger.entry_type == "INITIAL")
+        .order_by(CapitalLedger.id)
+        .first()
+    )
+    if init_row:
+        return round(float(init_row.balance_after), 2)
+    return float(get_settings().initial_capital_inr)
+
+
+def _mode_current_capital(db: Session, mode: str) -> float:
+    if mode == MODE_NAME:
+        return _ensure_research_ledger(db)
+    last_row = (
+        db.query(CapitalLedger)
+        .filter(CapitalLedger.mode == mode)
+        .order_by(desc(CapitalLedger.id))
+        .first()
+    )
+    if last_row:
+        return round(float(last_row.balance_after), 2)
+    return _mode_starting_capital(db, mode)
+
+
+def build_live_paper_snapshot(db: Session, mode: str = MODE_NAME) -> dict:
+    """Single authoritative live-paper snapshot for PAPER_RESEARCH, PAPER, or DEMO.
+
+    Strictly isolates capital, positions, trades, P&L, charges, and risk config per mode.
+    """
     from backend.app.engines.upstox_market_data import feed_manager
+    from backend.app.services.risk_service import get_risk_config
 
-    cur_bal = _ensure_research_ledger(db)
-    open_positions = db.query(Position).filter(Position.mode == MODE_NAME, Position.status == "OPEN").all()
-    trades = db.query(Trade).filter(Trade.mode == MODE_NAME).order_by(desc(Trade.id)).all()
-    trades_today_cnt = _trades_today(db, datetime.now(timezone.utc))
+    eff_mode = (mode or MODE_NAME).upper()
+    if eff_mode not in (MODE_NAME, "PAPER", "DEMO"):
+        eff_mode = MODE_NAME
 
-    gross_profit = round(sum(float(t.gross_pnl) for t in trades if t.gross_pnl > 0), 2)
-    gross_loss = round(abs(sum(float(t.gross_pnl) for t in trades if t.gross_pnl < 0)), 2)
-    total_charges = round(sum(float(t.total_charges) for t in trades), 2)
-    net_profit = round(sum(float(t.net_pnl) for t in trades), 2)
-    unrealized = round(sum(float(p.unrealized_pnl) for p in open_positions), 2)
-    wins = [float(t.net_pnl) for t in trades if t.net_pnl > 0]
-    losses = [float(t.net_pnl) for t in trades if t.net_pnl < 0]
-    loss_sum = abs(sum(losses))
+    starting_capital = _mode_starting_capital(db, eff_mode)
+    current_capital = _mode_current_capital(db, eff_mode)
+    inst_map = {i.id: i for i in db.query(Instrument).all()}
 
-    max_profit = round(max(wins), 2) if wins else 0.0
-    worst_loss = round(min(losses), 2) if losses else 0.0
-    avg_profit = round(sum(wins) / len(wins), 2) if wins else None
-    avg_loss = round(sum(losses) / len(losses), 2) if losses else None
-    avg_net = round(net_profit / len(trades), 2) if trades else None
-    open_exposure = round(sum(float(p.deployed_capital) for p in open_positions), 2)
+    open_positions = (
+        db.query(Position)
+        .filter(Position.mode == eff_mode, Position.status == "OPEN")
+        .order_by(desc(Position.id))
+        .all()
+    )
+    trades_q = db.query(Trade).filter(Trade.mode == eff_mode)
+    if eff_mode == "DEMO":
+        trades_q = trades_q.filter(Trade.verification_status != "TEST_FIXTURE")
+    trades_desc = trades_q.order_by(desc(Trade.id)).all()
+    trades_asc = list(reversed(trades_desc))
+    trade_num_map = {t.id: idx + 1 for idx, t in enumerate(trades_asc)}
 
-    peak = INITIAL_CAPITAL
-    eq = INITIAL_CAPITAL
+    wl = feed_manager.get_watchlist()
+    wl_exch_map = {i["symbol"]: i.get("exchange_timestamp") for i in wl.get("items", [])}
+    fallback_src = wl.get("data_provider") or wl.get("status") or "DATA UNAVAILABLE"
+
+    open_trades = []
+    for offset, p in enumerate(reversed(open_positions), start=1):
+        inst = inst_map.get(p.instrument_id)
+        sym = inst.symbol if inst else ""
+        open_trades.append(
+            _serialize_open_position(
+                p,
+                inst_map,
+                trade_number=len(trades_asc) + offset,
+                fallback_source=fallback_src,
+                exchange_ts=wl_exch_map.get(sym),
+            )
+        )
+    open_trades.reverse()
+
+    all_trades = [_serialize_closed_trade(t, inst_map, trade_num_map[t.id]) for t in trades_desc[:500]]
+    recently_closed = all_trades[:10]
+
+    today_ist = datetime.now(timezone.utc).astimezone(IST).date()
+    trades_today_closed = sum(
+        1 for t in trades_desc if (t.entry_ts if t.entry_ts.tzinfo else t.entry_ts.replace(tzinfo=timezone.utc)).astimezone(IST).date() == today_ist
+    )
+    trades_today_open = sum(
+        1 for p in open_positions if (p.opened_at if p.opened_at.tzinfo else p.opened_at.replace(tzinfo=timezone.utc)).astimezone(IST).date() == today_ist
+    )
+    trades_today = trades_today_closed + trades_today_open
+
+    gross_profit = round(sum(float(t.gross_pnl) for t in trades_desc if t.gross_pnl > 0), 2)
+    gross_loss = round(abs(sum(float(t.gross_pnl) for t in trades_desc if t.gross_pnl < 0)), 2)
+    realized_gross_pnl = round(sum(float(t.gross_pnl) for t in trades_desc), 2)
+    total_charges = round(sum(float(t.total_charges) for t in trades_desc), 2)
+    realized_net_pnl = round(sum(float(t.net_pnl) for t in trades_desc), 2)
+    unrealized_gross = round(sum(float(ot["unrealized_gross_pnl"]) for ot in open_trades), 2)
+    est_open_charges = round(sum(float(ot["estimated_charges"]) for ot in open_trades), 2)
+    unrealized_est_net = round(sum(float(ot["estimated_net_pnl"]) for ot in open_trades), 2)
+    invested_capital = round(sum(float(p.deployed_capital) for p in open_positions), 2)
+    available_capital = round(max(0.0, current_capital - invested_capital), 2)
+
+    today_realized_net = round(
+        sum(
+            float(t.net_pnl)
+            for t in trades_desc
+            if (t.exit_ts if t.exit_ts.tzinfo else t.exit_ts.replace(tzinfo=timezone.utc)).astimezone(IST).date() == today_ist
+        ),
+        2,
+    )
+
+    net_wins = [float(t.net_pnl) for t in trades_desc if t.net_pnl > 0]
+    net_losses = [float(t.net_pnl) for t in trades_desc if t.net_pnl < 0]
+    net_loss_sum = abs(sum(net_losses))
+
+    peak = starting_capital
+    eq = starting_capital
     max_dd = 0.0
-    for t in sorted(trades, key=lambda x: x.exit_ts):
+    for t in sorted(trades_desc, key=lambda x: x.exit_ts):
         eq += float(t.net_pnl)
         peak = max(peak, eq)
         if peak > 0:
             max_dd = max(max_dd, (peak - eq) / peak * 100.0)
 
-    strat_perf: dict[str, dict] = {}
-    for t in trades:
-        row = strat_perf.setdefault(t.strategy_code, {"trades": 0, "wins": 0, "gross_pnl": 0.0, "charges": 0.0, "net_pnl": 0.0})
-        row["trades"] += 1
-        row["wins"] += 1 if t.net_pnl > 0 else 0
-        row["gross_pnl"] = round(row["gross_pnl"] + float(t.gross_pnl), 2)
-        row["charges"] = round(row["charges"] + float(t.total_charges), 2)
-        row["net_pnl"] = round(row["net_pnl"] + float(t.net_pnl), 2)
+    # Check ledger reconciliation (ignore deposits/withdrawals offset if any exist in PAPER mode)
+    non_trade_flows = round(
+        sum(
+            float(r.amount)
+            for r in db.query(CapitalLedger)
+            .filter(CapitalLedger.mode == eff_mode, CapitalLedger.entry_type.in_(("DEPOSIT", "WITHDRAWAL")))
+            .all()
+        ),
+        2,
+    )
+    expected_capital = round(starting_capital + non_trade_flows + realized_net_pnl, 2)
+    recon_diff = round(current_capital - expected_capital, 2)
 
-    wl = feed_manager.get_watchlist()
+    if eff_mode == MODE_NAME:
+        cfg = get_research_config()
+    else:
+        rc = get_risk_config(db)
+        cfg = {
+            "mode": eff_mode,
+            "badge": "CONSERVATIVE PAPER" if eff_mode == "PAPER" else "DEMO / SANDBOX",
+            "initial_virtual_capital_inr": starting_capital,
+            "max_risk_per_trade_inr": rc["max_risk_per_trade_inr"],
+            "max_daily_loss_inr": rc["max_daily_loss_inr"],
+            "max_trades_per_day": rc["max_trades_per_day"],
+            "signal_based_unlimited": False,
+            "min_risk_reward_ratio": rc["min_risk_reward_ratio"],
+            "max_simultaneous_positions": rc["max_simultaneous_positions"],
+            "mandatory_eod_squareoff_ist": rc["intraday_squareoff_time_ist"],
+            "intraday_squareoff_time_ist": rc["intraday_squareoff_time_ist"],
+            "options_buying_only": rc["options_buying_only"],
+            "kill_switch_active": rc["kill_switch_active"],
+            "live_trading_enabled": False,
+        }
+
     return {
-        "config": get_research_config(),
+        "mode": eff_mode,
+        "config": cfg,
         "data_integrity": {
             "status": wl["status"],
             "data_provider": wl["data_provider"],
             "ws_state": wl["ws_state"],
             "ws_connected": wl["ws_connected"],
             "is_live_data": wl["is_live_data"],
+            "token_configured": wl["token_configured"],
         },
-        "metrics": {
-            "initial_capital": INITIAL_CAPITAL,
-            "current_capital": cur_bal,
-            "trades_today": trades_today_cnt,
-            "total_trades": len(trades),
+        "summary": {
+            "starting_capital": starting_capital,
+            "initial_capital": starting_capital,
+            "current_capital": current_capital,
+            "available_capital": available_capital,
+            "invested_capital": invested_capital,
+            "trades_today": trades_today,
             "open_positions": len(open_positions),
+            "closed_positions": len(trades_desc),
+            "total_trades": len(trades_desc),
+            "winning_trades": len(net_wins),
+            "losing_trades": len(net_losses),
             "gross_profit": gross_profit,
             "gross_loss": gross_loss,
-            "net_profit": net_profit,
-            "unrealized_pnl": unrealized,
+            "realized_gross_pnl": realized_gross_pnl,
+            "total_charges": total_charges,
             "total_charges_and_slippage": total_charges,
-            "max_profit_trade": max_profit,
-            "worst_case_loss_exposure": max(open_exposure, abs(worst_loss)),
-            "worst_loss_trade": worst_loss,
-            "avg_profit_per_trade": avg_profit,
-            "avg_loss_per_trade": avg_loss,
-            "avg_net_per_trade": avg_net,
-            "max_drawdown_pct": round(max_dd, 2) if trades else None,
-            "win_rate_pct": round((len(wins) / len(trades)) * 100.0, 2) if trades else None,
+            "realized_pnl": realized_net_pnl,
+            "net_profit": realized_net_pnl,
+            "todays_pnl": round(today_realized_net + unrealized_est_net, 2),
+            "today_realized_pnl": today_realized_net,
+            "unrealized_gross_pnl": unrealized_gross,
+            "estimated_open_charges": est_open_charges,
+            "unrealized_pnl": unrealized_est_net,
+            "total_net_pnl": round(realized_net_pnl + unrealized_est_net, 2),
+            "win_rate_pct": round((len(net_wins) / len(trades_desc)) * 100.0, 2) if trades_desc else None,
             "gross_profit_factor": round(gross_profit / gross_loss, 2) if gross_loss > 0 else None,
-            "net_profit_factor": round(sum(wins) / loss_sum, 2) if loss_sum > 0 else None,
-            "profit_factor": round(sum(wins) / loss_sum, 2) if loss_sum > 0 else None,
+            "net_profit_factor": round(sum(net_wins) / net_loss_sum, 2) if net_loss_sum > 0 else None,
+            "profit_factor": round(sum(net_wins) / net_loss_sum, 2) if net_loss_sum > 0 else None,
+            "max_drawdown_pct": round(max_dd, 2) if trades_desc else None,
+            "max_profit_trade": round(max(net_wins), 2) if net_wins else 0.0,
+            "worst_loss_trade": round(min(net_losses), 2) if net_losses else 0.0,
+            "worst_case_loss_exposure": max(invested_capital, abs(min(net_losses)) if net_losses else 0.0),
+            "avg_profit_per_trade": round(sum(net_wins) / len(net_wins), 2) if net_wins else None,
+            "avg_loss_per_trade": round(sum(net_losses) / len(net_losses), 2) if net_losses else None,
+            "avg_net_per_trade": round(realized_net_pnl / len(trades_desc), 2) if trades_desc else None,
+            "reconciliation_ok": abs(recon_diff) <= 0.05,
+            "reconciliation_diff": recon_diff,
         },
+        "open_trades": open_trades,
+        "recently_closed": recently_closed,
+        "all_trades": all_trades,
+        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def get_research_dashboard(db: Session) -> dict:
+    snap = build_live_paper_snapshot(db, MODE_NAME)
+    trades = snap["all_trades"]
+
+    strat_perf: dict[str, dict] = {}
+    for t in trades:
+        row = strat_perf.setdefault(t["strategy_code"], {"trades": 0, "wins": 0, "gross_pnl": 0.0, "charges": 0.0, "net_pnl": 0.0})
+        row["trades"] += 1
+        row["wins"] += 1 if t["net_pnl"] > 0 else 0
+        row["gross_pnl"] = round(row["gross_pnl"] + float(t["gross_pnl"]), 2)
+        row["charges"] = round(row["charges"] + float(t["total_charges"]), 2)
+        row["net_pnl"] = round(row["net_pnl"] + float(t["net_pnl"]), 2)
+
+    return {
+        "config": snap["config"],
+        "data_integrity": snap["data_integrity"],
+        "metrics": snap["summary"],
+        "today_summary": snap["summary"],
         "strategy_performance": strat_perf,
-        "active_positions": [
-            {
-                "id": p.id,
-                "trading_symbol": p.trading_symbol,
-                "option_type": p.option_type,
-                "strike": p.strike,
-                "expiry_date": p.expiry_date,
-                "quantity": p.quantity,
-                "entry_price": p.avg_entry_price,
-                "current_price": p.current_price,
-                "initial_stop": p.stop_loss,
-                "trailing_stop": p.trailing_stop,
-                "deployed_capital": p.deployed_capital,
-                "unrealized_pnl": p.unrealized_pnl,
-            }
-            for p in open_positions
-        ],
-        "trades": [
-            {
-                "id": t.id,
-                "strategy_code": t.strategy_code,
-                "trading_symbol": t.trading_symbol,
-                "quantity": t.quantity,
-                "entry_price": t.entry_price,
-                "exit_price": t.exit_price,
-                "gross_pnl": t.gross_pnl,
-                "total_charges": t.total_charges,
-                "net_pnl": t.net_pnl,
-                "exit_reason": t.exit_reason,
-                "verification_status": t.verification_status,
-                "entry_ts": t.entry_ts.isoformat(),
-                "exit_ts": t.exit_ts.isoformat(),
-            }
-            for t in trades[:50]
-        ],
+        "active_positions": snap["open_trades"],
+        "recently_closed": snap["recently_closed"],
+        "trades": trades,
     }
