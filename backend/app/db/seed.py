@@ -119,7 +119,7 @@ def seed_database(db: Session) -> None:
                 )
             )
 
-    # 5. Initial capital ledger entry (INR 25,000 virtual capital)
+    # 5. Initial capital ledger entry (from configured INITIAL_CAPITAL_INR)
     if db.query(CapitalLedger).count() == 0:
         db.add(
             CapitalLedger(
@@ -128,7 +128,7 @@ def seed_database(db: Session) -> None:
                 balance_after=settings.initial_capital_inr,
                 mode="PAPER",
                 reference_id="INIT-001",
-                description="Initial virtual paper trading capital (INR 25,000 default).",
+                description=f"Initial virtual paper trading capital (INR {settings.initial_capital_inr:,.2f}).",
                 verification_status="SIMULATED",
             )
         )

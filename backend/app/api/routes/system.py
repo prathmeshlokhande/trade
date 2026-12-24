@@ -58,12 +58,12 @@ def overview(db: Session = Depends(get_db)):
     settings = get_settings()
     current_capital = _compute_capital_balance(db)
     starting_capital = float(get_setting(db, "initial_capital_inr", settings.initial_capital_inr))
-    active_positions = db.query(Position).filter(Position.status == "OPEN").all()
+    active_positions = db.query(Position).filter(Position.mode == "PAPER", Position.status == "OPEN").all()
     deployed = round(sum(float(p.deployed_capital) for p in active_positions), 2)
     unrealized_pnl = round(sum(float(p.unrealized_pnl) for p in active_positions), 2)
     available_balance = round(max(0.0, current_capital - deployed), 2)
 
-    trades = db.query(Trade).all()
+    trades = db.query(Trade).filter(Trade.mode == "PAPER").all()
     total_trades = len(trades)
     realized_pnl = round(sum(float(t.net_pnl) for t in trades), 2)
     gross_profit = sum(float(t.net_pnl) for t in trades if t.net_pnl > 0)
@@ -72,7 +72,15 @@ def overview(db: Session = Depends(get_db)):
 
     win_rate = round((wins / total_trades) * 100, 2) if total_trades > 0 else None
     profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else None
-    max_drawdown = None if total_trades == 0 else 0.0
+    peak = starting_capital
+    eq = starting_capital
+    dd_pct = 0.0
+    for t in sorted(trades, key=lambda x: x.exit_ts):
+        eq += float(t.net_pnl)
+        peak = max(peak, eq)
+        if peak > 0:
+            dd_pct = max(dd_pct, (peak - eq) / peak * 100.0)
+    max_drawdown = None if total_trades == 0 else round(dd_pct, 2)
 
     today_utc = datetime.now(timezone.utc).date()
     today_pnl = round(

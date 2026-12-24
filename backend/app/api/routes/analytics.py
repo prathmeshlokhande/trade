@@ -16,6 +16,18 @@ from backend.app.services.risk_service import get_setting
 router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
 
 
+def _compute_max_drawdown_pct(trades: list[Trade], starting_capital: float) -> float:
+    peak = starting_capital if starting_capital > 0 else 0.0
+    equity = peak
+    max_dd = 0.0
+    for t in sorted(trades, key=lambda x: x.exit_ts):
+        equity += float(t.net_pnl)
+        peak = max(peak, equity)
+        if peak > 0:
+            max_dd = max(max_dd, (peak - equity) / peak * 100.0)
+    return round(max_dd, 2)
+
+
 def _summarize_trades(trades: list[Trade], starting_capital: float) -> dict:
     total = len(trades)
     if total == 0:
@@ -29,6 +41,7 @@ def _summarize_trades(trades: list[Trade], starting_capital: float) -> dict:
             "total_charges": 0.0,
             "net_pnl": 0.0,
             "roi_pct": 0.0,
+            "gross_profit_factor": None,
             "profit_factor": None,
             "max_drawdown_pct": None,
             "sharpe_ratio": None,
@@ -39,12 +52,12 @@ def _summarize_trades(trades: list[Trade], starting_capital: float) -> dict:
             "max_consecutive_losses": 0,
         }
 
-    wins = [t.net_pnl for t in trades if t.net_pnl > 0]
-    losses = [t.net_pnl for t in trades if t.net_pnl < 0]
-    gross_profit = round(sum(t.gross_pnl for t in trades if t.gross_pnl > 0), 2)
-    gross_loss = round(abs(sum(t.gross_pnl for t in trades if t.gross_pnl < 0)), 2)
-    total_charges = round(sum(t.total_charges for t in trades), 2)
-    net_pnl = round(sum(t.net_pnl for t in trades), 2)
+    wins = [float(t.net_pnl) for t in trades if t.net_pnl > 0]
+    losses = [float(t.net_pnl) for t in trades if t.net_pnl < 0]
+    gross_profit = round(sum(float(t.gross_pnl) for t in trades if t.gross_pnl > 0), 2)
+    gross_loss = round(abs(sum(float(t.gross_pnl) for t in trades if t.gross_pnl < 0)), 2)
+    total_charges = round(sum(float(t.total_charges) for t in trades), 2)
+    net_pnl = round(sum(float(t.net_pnl) for t in trades), 2)
     win_sum = sum(wins)
     loss_sum = abs(sum(losses))
 
@@ -67,8 +80,9 @@ def _summarize_trades(trades: list[Trade], starting_capital: float) -> dict:
         "total_charges": total_charges,
         "net_pnl": net_pnl,
         "roi_pct": round((net_pnl / starting_capital) * 100, 2) if starting_capital > 0 else 0.0,
+        "gross_profit_factor": round(gross_profit / gross_loss, 2) if gross_loss > 0 else None,
         "profit_factor": round(win_sum / loss_sum, 2) if loss_sum > 0 else None,
-        "max_drawdown_pct": 0.0,
+        "max_drawdown_pct": _compute_max_drawdown_pct(trades, starting_capital),
         "sharpe_ratio": None,
         "sortino_ratio": None,
         "expected_value_per_trade": round(net_pnl / total, 2),
@@ -83,8 +97,8 @@ def performance_summary(db: Session = Depends(get_db)):
     starting_capital = float(get_setting(db, "initial_capital_inr", get_settings().initial_capital_inr))
     all_trades = db.query(Trade).all()
     buckets = {
-        "VERIFIED": [t for t in all_trades if t.verification_status == "VERIFIED"],
-        "SIMULATED": [t for t in all_trades if t.verification_status == "SIMULATED"],
+        "VERIFIED": [t for t in all_trades if t.verification_status in ("VERIFIED", "UPSTOX_V2_REST", "UPSTOX_V3_WS")],
+        "SIMULATED": [t for t in all_trades if t.verification_status in ("SIMULATED", "SIMULATED_OPTION_PROXY")],
         "UNVERIFIED": [t for t in all_trades if t.verification_status == "UNVERIFIED"],
     }
     return {
@@ -92,20 +106,39 @@ def performance_summary(db: Session = Depends(get_db)):
         "buckets": {k: _summarize_trades(v, starting_capital) for k, v in buckets.items()},
         "has_trades": len(all_trades) > 0,
         "equity_curve": [],
-        "disclaimer": "Empty metrics reflect real state: zero trades executed. Performance is never fabricated.",
+        "disclaimer": (
+            "Metrics segmented by provenance (VERIFIED includes UPSTOX_V2_REST/UPSTOX_V3_WS real-quote paper trades). "
+            "Profit Factor shows Net PF (post-charge) alongside Gross PF (pre-charge)."
+            if all_trades
+            else "Empty metrics reflect real state: zero trades executed. Performance is never fabricated."
+        ),
     }
 
 
 @router.get("/capital-ledger")
-def get_capital_ledger(db: Session = Depends(get_db)):
-    rows = db.query(CapitalLedger).order_by(desc(CapitalLedger.id)).limit(200).all()
+def get_capital_ledger(mode: str | None = None, db: Session = Depends(get_db)):
+    # Always compute summary strictly from the isolated PAPER ledger (never mix DEMO / PAPER_RESEARCH balances!).
+    paper_rows = (
+        db.query(CapitalLedger)
+        .filter(CapitalLedger.mode == "PAPER")
+        .order_by(desc(CapitalLedger.id))
+        .limit(200)
+        .all()
+    )
     starting_capital = float(get_setting(db, "initial_capital_inr", get_settings().initial_capital_inr))
-    current_balance = rows[0].balance_after if rows else starting_capital
-    withdrawals = round(sum(abs(r.amount) for r in rows if r.entry_type == "WITHDRAWAL"), 2)
-    charges = round(sum(abs(r.amount) for r in rows if r.entry_type == "CHARGES"), 2)
-    realized = round(sum(r.amount for r in rows if r.entry_type == "REALIZED_PNL"), 2)
+    current_balance = paper_rows[0].balance_after if paper_rows else starting_capital
+    withdrawals = round(sum(abs(r.amount) for r in paper_rows if r.entry_type == "WITHDRAWAL"), 2)
+    charges = round(sum(abs(r.amount) for r in paper_rows if r.entry_type == "CHARGES"), 2)
+    realized = round(sum(r.amount for r in paper_rows if r.entry_type == "REALIZED_PNL"), 2)
+
+    q = db.query(CapitalLedger)
+    if mode and mode.upper() in ("PAPER", "DEMO", "PAPER_RESEARCH"):
+        q = q.filter(CapitalLedger.mode == mode.upper())
+    rows = q.order_by(desc(CapitalLedger.id)).limit(200).all()
+
     return {
         "summary": {
+            "mode": "PAPER",
             "starting_capital": starting_capital,
             "current_capital": round(float(current_balance), 2),
             "available_capital": round(float(current_balance), 2),
@@ -136,7 +169,12 @@ def get_capital_ledger(db: Session = Depends(get_db)):
 
 @router.post("/capital-ledger/entry")
 def add_capital_entry(payload: CapitalEntryRequest, db: Session = Depends(get_db)):
-    last = db.query(CapitalLedger).order_by(desc(CapitalLedger.id)).first()
+    last = (
+        db.query(CapitalLedger)
+        .filter(CapitalLedger.mode == "PAPER")
+        .order_by(desc(CapitalLedger.id))
+        .first()
+    )
     prev_balance = float(last.balance_after) if last else float(get_settings().initial_capital_inr)
 
     delta = payload.amount if payload.entry_type == "DEPOSIT" else -payload.amount

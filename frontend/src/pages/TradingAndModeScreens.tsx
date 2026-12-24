@@ -14,7 +14,7 @@ export function SignalsScreen() {
       {items.length === 0 ? (
         <EmptyState
           title="No trading signals generated"
-          description="Signals are never generated using simulated, stale, or incomplete market data. The Quantitative Strategy & Intelligent Decision Engine arrives in Phases 4–5."
+          description="Signals are never generated using simulated, stale, or incomplete market data. The sole active strategy (EMA50_ENGULFING) scans verified Upstox candles during market hours."
         />
       ) : (
         <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
@@ -29,7 +29,7 @@ export function PositionsScreen() {
   return (
     <Panel title="Active Positions" subtitle="Maximum 1 simultaneous long CE/PE intraday position enforced">
       {items.length === 0 ? (
-        <EmptyState title="No active positions" description="You have 0 open option positions. Automatic paper trading execution activates in Phase 7." />
+        <EmptyState title="No active positions" description="You have 0 open option positions in conservative PAPER mode. Check the Paper Trading tab for isolated PAPER_RESEARCH positions." />
       ) : (
         <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
       )}
@@ -67,10 +67,15 @@ export function TradesScreen() {
 
 export function StrategiesScreen() {
   const [items, setItems] = useState<StrategyItem[]>([]);
+  const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState("");
 
   const load = () => {
-    api.getStrategies().then((r) => setItems(r.items)).catch(() => {});
+    setLoading(true);
+    api.getStrategies()
+      .then((r) => setItems(r.items))
+      .catch(() => {})
+      .finally(() => setLoading(false));
   };
   useEffect(load, []);
 
@@ -87,44 +92,48 @@ export function StrategiesScreen() {
   return (
     <Panel title="Strategy Management (Sole Active Strategy)" subtitle="50 EMA Pullback + Engulfing — >/< 50 EMA trend filter + pullback + engulfing candle, swing SL, 1:1.5–1:3 R:R (all other strategies removed)">
       {msg && <div className="mb-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{msg}</div>}
-      <div className="overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-terminal-border text-terminal-muted">
-            <tr>
-              <th className="py-2 pr-3">#</th>
-              <th className="py-2 pr-3">Strategy</th>
-              <th className="py-2 pr-3">Category</th>
-              <th className="py-2 pr-3">Implementation</th>
-              <th className="py-2 pr-3">Parameters</th>
-              <th className="py-2">Config Flag</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-terminal-border/60">
-            {items.map((s, idx) => (
-              <tr key={s.code}>
-                <td className="py-2 pr-3 text-slate-400">{idx + 1}</td>
-                <td className="py-2 pr-3">
-                  <div className="font-semibold text-slate-100">{s.name}</div>
-                  <div className="text-[10px] text-slate-500">{s.code}</div>
-                </td>
-                <td className="py-2 pr-3"><Badge>{s.category}</Badge></td>
-                <td className="py-2 pr-3">
-                  <Badge variant={s.is_implemented ? "good" : "warn"}>{s.is_implemented ? "READY" : s.status}</Badge>
-                </td>
-                <td className="py-2 pr-3 font-mono text-[10px] text-slate-400">{JSON.stringify(s.parameters)}</td>
-                <td className="py-2">
-                  <button
-                    onClick={() => onToggle(s)}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${s.is_enabled ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40" : "bg-slate-800 text-slate-300 border border-slate-700"}`}
-                  >
-                    {s.is_enabled ? "Enabled" : "Disabled"}
-                  </button>
-                </td>
+      {loading && items.length === 0 ? (
+        <EmptyState title="Loading strategy registry..." description="Fetching active strategy configuration from backend." />
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[680px] text-left text-xs">
+            <thead className="border-b border-terminal-border text-terminal-muted">
+              <tr>
+                <th className="py-2 pr-3">#</th>
+                <th className="py-2 pr-3">Strategy</th>
+                <th className="py-2 pr-3">Category</th>
+                <th className="py-2 pr-3">Implementation</th>
+                <th className="py-2 pr-3">Parameters</th>
+                <th className="py-2 text-right whitespace-nowrap">Config Flag</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody className="divide-y divide-terminal-border/60">
+              {items.map((s, idx) => (
+                <tr key={s.code}>
+                  <td className="py-2 pr-3 text-slate-400">{idx + 1}</td>
+                  <td className="py-2 pr-3">
+                    <div className="font-semibold text-slate-100">{s.name}</div>
+                    <div className="text-[10px] text-slate-500">{s.code}</div>
+                  </td>
+                  <td className="py-2 pr-3 whitespace-nowrap"><Badge>{s.category}</Badge></td>
+                  <td className="py-2 pr-3 whitespace-nowrap">
+                    <Badge variant={s.is_implemented ? "good" : "warn"}>{s.is_implemented ? "READY" : s.status}</Badge>
+                  </td>
+                  <td className="max-w-[280px] break-all py-2 pr-3 font-mono text-[10px] text-slate-400">{JSON.stringify(s.parameters)}</td>
+                  <td className="py-2 text-right whitespace-nowrap">
+                    <button
+                      onClick={() => onToggle(s)}
+                      className={`rounded-md px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${s.is_enabled ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40" : "bg-slate-800 text-slate-300 border border-slate-700"}`}
+                    >
+                      {s.is_enabled ? "Enabled" : "Disabled"}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </Panel>
   );
 }
@@ -251,7 +260,7 @@ export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onMo
           <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Gross Profit / Loss</div><div className="mt-1 font-semibold"><span className="text-emerald-400">₹{Number(rm.gross_profit ?? 0).toFixed(2)}</span> / <span className="text-rose-400">₹{Number(rm.gross_loss ?? 0).toFixed(2)}</span></div></div>
           <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Net Profit / Charges</div><div className="mt-1 font-semibold"><span className={Number(rm.net_profit ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}>₹{Number(rm.net_profit ?? 0).toFixed(2)}</span> / ₹{Number(rm.total_charges_and_slippage ?? 0).toFixed(2)}</div></div>
           <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">Avg Win / Loss / Net</div><div className="mt-1 font-semibold">{rm.avg_profit_per_trade !== null && rm.avg_profit_per_trade !== undefined ? `₹${Number(rm.avg_profit_per_trade).toFixed(0)}` : "N/A"} / {rm.avg_loss_per_trade !== null && rm.avg_loss_per_trade !== undefined ? `₹${Number(rm.avg_loss_per_trade).toFixed(0)}` : "N/A"} / {rm.avg_net_per_trade !== null && rm.avg_net_per_trade !== undefined ? `₹${Number(rm.avg_net_per_trade).toFixed(0)}` : "N/A"}</div></div>
-          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">DD / Exp / WR / PF</div><div className="mt-1 font-semibold">{String(rm.max_drawdown_pct ?? "N/A")}% / ₹{Number(rm.worst_case_loss_exposure ?? 0).toFixed(0)} / {String(rm.win_rate_pct ?? "N/A")}% / {String(rm.profit_factor ?? "N/A")}</div></div>
+          <div className="rounded-lg border border-terminal-border bg-terminal-surface p-2.5"><div className="text-terminal-muted">DD / Exp / WR / PF (Net · Gross)</div><div className="mt-1 font-semibold">{String(rm.max_drawdown_pct ?? "N/A")}% / ₹{Number(rm.worst_case_loss_exposure ?? 0).toFixed(0)} / {String(rm.win_rate_pct ?? "N/A")}% / {String(rm.net_profit_factor ?? rm.profit_factor ?? "N/A")} · {String(rm.gross_profit_factor ?? "N/A")}</div></div>
         </div>
         {rStrats.length > 0 && (
           <div className="mt-3 overflow-x-auto">
@@ -320,7 +329,7 @@ export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onMo
         )}
       </Panel>
 
-      <Panel title="Official Sandbox & Demo Trading Account" subtitle="Separate virtual INR 15,000 ledger — Upstox Sandbox (https://sandbox.upstox.com) with production URL hard-blocked">
+      <Panel title="Official Sandbox & Demo Trading Account" subtitle={`Separate virtual INR ${Number(acc.starting_balance ?? 15000).toLocaleString("en-IN")} ledger — Upstox Sandbox (https://sandbox.upstox.com) with production URL hard-blocked`}>
         <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
           <Badge variant={demo?.execution_backend === "SANDBOX_EXECUTION" ? "good" : "warn"}>EXEC: {String(demo?.execution_backend ?? "LOADING")}</Badge>
           <Badge variant="simulated">DATA: {String(demo?.market_data_source ?? "SIMULATED_MARKET_DATA")}</Badge>
@@ -376,7 +385,7 @@ export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onMo
 
       <Panel title="Official Broker Sandbox Provider Evaluation" subtitle="Free official sandboxes prioritized; no paid subscriptions purchased">
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full min-w-[680px] text-left text-xs">
             <thead className="border-b border-terminal-border text-terminal-muted">
               <tr><th className="py-2 pr-3">Broker</th><th className="py-2 pr-3">Official Sandbox?</th><th className="py-2 pr-3">Pricing</th><th className="py-2 pr-3">Supported Features</th><th className="py-2">Limitations</th></tr>
             </thead>

@@ -492,6 +492,8 @@ def get_research_dashboard(db: Session) -> dict:
             "avg_net_per_trade": avg_net,
             "max_drawdown_pct": round(max_dd, 2) if trades else None,
             "win_rate_pct": round((len(wins) / len(trades)) * 100.0, 2) if trades else None,
+            "gross_profit_factor": round(gross_profit / gross_loss, 2) if gross_loss > 0 else None,
+            "net_profit_factor": round(sum(wins) / loss_sum, 2) if loss_sum > 0 else None,
             "profit_factor": round(sum(wins) / loss_sum, 2) if loss_sum > 0 else None,
         },
         "strategy_performance": strat_perf,

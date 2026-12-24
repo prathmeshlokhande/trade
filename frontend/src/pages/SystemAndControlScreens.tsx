@@ -223,7 +223,7 @@ export function AnalyticsScreen() {
             <KpiCard label="Win Rate" value={m.win_rate_pct !== null ? `${m.win_rate_pct}%` : "N/A"} />
             <KpiCard label="Net P&L" value={formatINR(m.net_pnl)} />
             <KpiCard label="Total Charges" value={formatINR(m.total_charges)} />
-            <KpiCard label="Profit Factor" value={m.profit_factor !== null ? String(m.profit_factor) : "N/A"} />
+            <KpiCard label="Profit Factor (Net)" value={m.profit_factor !== null ? String(m.profit_factor) : "N/A"} sub={`Gross PF: ${String((m as unknown as Record<string, unknown>).gross_profit_factor ?? "N/A")}`} />
             <KpiCard label="Max Drawdown" value={m.max_drawdown_pct !== null ? `${m.max_drawdown_pct}%` : "N/A"} />
             <KpiCard label="Sharpe / Sortino" value={`${m.sharpe_ratio ?? "N/A"} / ${m.sortino_ratio ?? "N/A"}`} />
             <KpiCard label="Expectancy / Trade" value={m.expected_value_per_trade !== null ? formatINR(m.expected_value_per_trade) : "N/A"} />
@@ -238,6 +238,7 @@ export function AnalyticsScreen() {
 
 export function CapitalManagementScreen({ onUpdated }: { onUpdated: () => void }) {
   const [ledger, setLedger] = useState<CapitalLedgerResponse | null>(null);
+  const [modeFilter, setModeFilter] = useState<"ALL" | "PAPER" | "PAPER_RESEARCH" | "DEMO">("ALL");
   const [entryType, setEntryType] = useState<"DEPOSIT" | "WITHDRAWAL">("DEPOSIT");
   const [amount, setAmount] = useState("1000");
   const [description, setDescription] = useState("Virtual paper capital adjustment");
@@ -245,6 +246,8 @@ export function CapitalManagementScreen({ onUpdated }: { onUpdated: () => void }
 
   const load = () => { api.getCapitalLedger().then(setLedger).catch(() => {}); };
   useEffect(load, []);
+
+  const visibleItems = (ledger?.items ?? []).filter((r) => modeFilter === "ALL" || r.mode === modeFilter);
 
   const submit = async () => {
     setMsg("");
@@ -280,12 +283,29 @@ export function CapitalManagementScreen({ onUpdated }: { onUpdated: () => void }
           <button onClick={submit} className="rounded-lg bg-sky-500 px-3 py-2 font-semibold text-slate-950 hover:bg-sky-400">Record Entry</button>
         </div>
       </Panel>
-      <Panel title="Capital Ledger History">
+      <Panel
+        title="Capital Ledger History"
+        subtitle="Summary KPIs above reflect the isolated PAPER ledger only. Filter below to inspect PAPER_RESEARCH or DEMO ledgers."
+        right={
+          <div className="flex flex-wrap gap-1.5">
+            {(["ALL", "PAPER", "PAPER_RESEARCH", "DEMO"] as const).map((mf) => (
+              <button
+                key={mf}
+                onClick={() => setModeFilter(mf)}
+                className={`rounded-md px-2 py-1 text-[11px] font-medium ${modeFilter === mf ? "bg-sky-500 text-slate-950" : "border border-terminal-border bg-terminal-surface text-slate-300"}`}
+              >
+                {mf}
+              </button>
+            ))}
+          </div>
+        }
+      >
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full min-w-[680px] text-left text-xs">
             <thead className="border-b border-terminal-border text-terminal-muted">
               <tr>
                 <th className="py-2 pr-3">Ref</th>
+                <th className="py-2 pr-3">Mode</th>
                 <th className="py-2 pr-3">Type</th>
                 <th className="py-2 pr-3">Amount</th>
                 <th className="py-2 pr-3">Balance After</th>
@@ -294,9 +314,10 @@ export function CapitalManagementScreen({ onUpdated }: { onUpdated: () => void }
               </tr>
             </thead>
             <tbody className="divide-y divide-terminal-border/60">
-              {ledger?.items.map((r) => (
+              {visibleItems.map((r) => (
                 <tr key={r.id}>
                   <td className="py-2 pr-3 font-mono text-[11px]">{r.reference_id}</td>
+                  <td className="py-2 pr-3"><Badge variant={r.mode === "PAPER_RESEARCH" ? "simulated" : r.mode === "DEMO" ? "paper" : "neutral"}>{r.mode}</Badge></td>
                   <td className="py-2 pr-3"><Badge>{r.entry_type}</Badge></td>
                   <td className={`py-2 pr-3 tabular-nums ${r.amount >= 0 ? "text-emerald-400" : "text-rose-400"}`}>{formatINR(r.amount)}</td>
                   <td className="py-2 pr-3 tabular-nums font-medium">{formatINR(r.balance_after)}</td>
@@ -405,7 +426,7 @@ export function NotificationsScreen() {
   }, []);
   return (
     <div className="space-y-4">
-      <Panel title="Telegram Bot Integration" subtitle="Delivery engine scheduled for Phase 10; token is never exposed unmasked">
+      <Panel title="Telegram Bot Integration" subtitle="Bot token is loaded from environment variables and never exposed unmasked">
         <div className="flex flex-wrap gap-3 text-xs">
           <Badge variant={tg?.enabled ? "good" : "warn"}>Telegram: {tg?.status ?? "NOT_CONFIGURED"}</Badge>
           <span className="text-terminal-muted">Bot Token: <span className="font-mono text-slate-200">{tg?.bot_token_masked || "Not configured in .env"}</span></span>

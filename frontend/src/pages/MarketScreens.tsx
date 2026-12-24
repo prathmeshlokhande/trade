@@ -87,11 +87,13 @@ export function OverviewScreen({
         <div className="rounded-xl border border-terminal-border bg-terminal-card p-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="text-[11px] font-medium uppercase tracking-wider text-terminal-muted">Upstox V3 WS Health</div>
-            <DataStatusBadge status={wsH?.connected ? "VERIFIED LIVE" : (wsH?.token_configured ? "DISCONNECTED" : "DATA UNAVAILABLE")} />
+            <Badge variant={wsH?.connected ? "paper" : "bad"}>
+              {wsH?.connected ? "CONNECTED" : (wsH?.token_configured ? "DISCONNECTED" : "DATA UNAVAILABLE")}
+            </Badge>
           </div>
           <div className="mt-2 text-sm font-semibold text-slate-100">{wsH?.state ?? "CREDENTIALS_REQUIRED"}</div>
           <div className="mt-1 text-[10px] text-slate-400">
-            Reconnects: {wsH?.reconnect_attempts ?? 0} • Dup drop: {wsH?.duplicate_ticks_rejected ?? 0}
+            Feed: {idxStatus} • Reconnects: {wsH?.reconnect_attempts ?? 0} • Dup drop: {wsH?.duplicate_ticks_rejected ?? 0}
           </div>
         </div>
       </div>
@@ -137,7 +139,7 @@ export function OverviewScreen({
         <KpiCard label="Profit Factor" value={c.profit_factor !== null ? String(c.profit_factor) : "N/A"} sub="Requires wins & losses" />
         <KpiCard label="Market Status" value={c.market_status.status} sub={c.market_status.session_hours} tone={c.market_status.is_open ? "good" : "warn"} />
         <KpiCard label="Broker Connection" value={c.broker_connection_status.split(" ")[0]} sub={c.broker_connection_status} tone={wsH?.connected ? "good" : "warn"} />
-        <KpiCard label="Data Freshness" value={c.data_freshness.label} sub={`Age: ${c.data_freshness.staleness_seconds !== null ? `${c.data_freshness.staleness_seconds}s` : "N/A"}`} tone={c.data_freshness.is_live_data ? "good" : "bad"} />
+        <KpiCard label="Data Freshness" value={c.data_freshness.label} sub={`Age: ${c.data_freshness.staleness_seconds !== null ? `${c.data_freshness.staleness_seconds}s` : "N/A"}`} tone={c.data_freshness.is_live_data ? "good" : c.data_freshness.label === "DELAYED" ? "info" : "bad"} />
         <KpiCard label="Operating Mode" value={c.operating_mode} sub={c.kill_switch_active ? "Emergency halt engaged" : "Live trading locked OFF"} tone={c.kill_switch_active ? "bad" : "info"} />
       </div>
 
@@ -149,7 +151,7 @@ export function OverviewScreen({
           className="lg:col-span-2"
         >
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="w-full min-w-[560px] text-left text-xs">
               <thead className="border-b border-terminal-border text-terminal-muted">
                 <tr>
                   <th className="py-2 pr-3">Symbol</th>
@@ -365,14 +367,24 @@ export function ChartsScreen() {
 export function OptionChainScreen() {
   const [symbol, setSymbol] = useState("NIFTY");
   const [chain, setChain] = useState<OptionChainResponse | null>(null);
+  const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState("");
 
   useEffect(() => {
+    let active = true;
+    setLoading(true);
     setErrorMsg("");
-    api.getOptionChain(symbol).then(setChain).catch((err: Error) => {
-      setChain(null);
-      setErrorMsg(err.message);
+    api.getOptionChain(symbol).then((res) => {
+      if (active) setChain(res);
+    }).catch((err: Error) => {
+      if (active) {
+        setChain(null);
+        setErrorMsg(err.message);
+      }
+    }).finally(() => {
+      if (active) setLoading(false);
     });
+    return () => { active = false; };
   }, [symbol]);
 
   const maxOi = Math.max(
@@ -382,7 +394,9 @@ export function OptionChainScreen() {
 
   return (
     <div className="space-y-4">
-      <SimulatedNotice status={chain?.status ?? "DATA UNAVAILABLE"} text={chain?.disclaimer || errorMsg || "NO VERIFIED OPTION DATA – NO TRADE"} />
+      {!loading && (
+        <SimulatedNotice status={chain?.status ?? "DATA UNAVAILABLE"} text={chain?.disclaimer || errorMsg || "NO VERIFIED OPTION DATA – NO TRADE"} />
+      )}
       {chain?.analytics && (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
           <KpiCard label="PCR (OI)" value={String(chain.analytics.pcr_oi ?? "—")} sub={chain.analytics.consistent_expiry ? `Expiry: ${chain.analytics.expiry_date}` : "Inconsistent expiry"} />
@@ -413,7 +427,12 @@ export function OptionChainScreen() {
           </div>
         }
       >
-        {!chain || chain.rows.length === 0 ? (
+        {loading ? (
+          <EmptyState
+            title={`Loading ${symbol} option chain...`}
+            description="Fetching official Upstox V2 option chain snapshot (actual LTP, bid/ask, OI, IV & Greeks)."
+          />
+        ) : !chain || chain.rows.length === 0 ? (
           <EmptyState
             title="NO VERIFIED OPTION DATA – NO TRADE"
             description="Synthetic option chains and Black-Scholes proxy prices have been removed from production. Configure UPSTOX_ANALYTICS_TOKEN to load live Upstox V2 option chain quotes (actual LTP, bid/ask, OI, IV & Greeks)."
