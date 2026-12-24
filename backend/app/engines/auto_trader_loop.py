@@ -19,6 +19,7 @@ from backend.app.core.config import get_settings
 from backend.app.db.models import Instrument, Position, Strategy
 from backend.app.db.session import SessionLocal
 from backend.app.engines.demo_orchestrator import execute_demo_order, tick_demo_position
+from backend.app.core.constants import DEFAULT_SQUAREOFF_IST
 from backend.app.engines.market_calendar import KOLKATA_TZ, is_market_open_ist, validate_expiry_date
 from backend.app.engines.paper_research import (
     DEFAULT_EXIT_METHOD,
@@ -39,15 +40,7 @@ from backend.app.services.risk_service import get_risk_config
 
 logger = logging.getLogger("auto_trader_loop")
 
-DEFAULT_RESEARCH_CODES = (
-    "ORB",
-    "SR_BREAKOUT",
-    "VOL_EXPANSION",
-    "TREND_FOLLOWING",
-    "MOMENTUM",
-    "SUPERTREND",
-    "MACD",
-)
+DEFAULT_RESEARCH_CODES = ("EMA50_ENGULFING",)
 
 _recent_rejections: deque[dict[str, Any]] = deque(maxlen=40)
 _seen_rejection_bar_keys: set[tuple[str, str, int]] = set()
@@ -278,14 +271,15 @@ def run_single_auto_cycle(
                     db.commit()
                 demo_result = {"decision": _state["last_decision"], "executed": tick_res["action"] == "CLOSED", "detail": tick_res}
 
-        # 2. Evaluate enabled strategies using verified OHLC candles + verified Upstox option quotes.
+        # 2. Evaluate sole active strategy (EMA50_ENGULFING) — block NEW entries at/after 15:15 IST!
         enabled_codes = {s.code for s in db.query(Strategy).filter(Strategy.is_enabled.is_(True)).all()}
         active_codes = enabled_codes if enabled_codes else set(DEFAULT_RESEARCH_CODES)
         strat_instances = [cls() for cls in ALL_STRATEGIES if cls.code in active_codes]
+        allow_new_entries = now_ist.time() < DEFAULT_SQUAREOFF_IST
 
         any_feed_ok = False
         rejected_this_cycle = False
-        if demo_result is None:
+        if demo_result is None and allow_new_entries:
             for sym in ("NIFTY", "BANKNIFTY", "SENSEX"):
                 try:
                     df = fetch_fn(sym)
@@ -415,10 +409,11 @@ def run_single_auto_cycle(
                         q_r["ltp"],
                         trend_reversed=trend_rev,
                         exit_method=DEFAULT_EXIT_METHOD,
+                        strategy_code="EMA50_ENGULFING",
                         data_source_label=chain_r.get("data_provider", "UPSTOX_V2_REST"),
                         now_utc=now_utc,
                     )
-            else:
+            elif allow_new_entries:
                 for sym_r in ("NIFTY", "BANKNIFTY", "SENSEX"):
                     try:
                         df_r = fetch_fn(sym_r)
@@ -473,6 +468,12 @@ def run_single_auto_cycle(
             if research_result is not None:
                 demo_result["paper_research"] = research_result
             return demo_result
+
+        if not allow_new_entries:
+            _state["last_successful_cycle_ist"] = now_ist.isoformat()
+            _state["consecutive_errors"] = 0
+            _state["last_decision"] = "EOD_ENTRY_CUTOFF_1515"
+            return {"decision": "EOD_ENTRY_CUTOFF_1515", "executed": False, "paper_research": research_result}
 
         if any_feed_ok:
             _state["last_successful_cycle_ist"] = now_ist.isoformat()

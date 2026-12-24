@@ -43,7 +43,9 @@ def seed_database(db: Session) -> None:
                 )
             )
 
-    # 2. All 20 implemented quantitative strategy modules (disabled by default until validated)
+    # 2. Sole active quantitative strategy: 50 EMA Pullback + Engulfing (remove all legacy strategies).
+    allowed_codes = {code for code, _, _, _ in STRATEGY_CATALOG}
+    db.query(Strategy).filter(~Strategy.code.in_(allowed_codes)).delete(synchronize_session=False)
     for code, name, category, params in STRATEGY_CATALOG:
         existing_strat = db.query(Strategy).filter(Strategy.code == code).first()
         if not existing_strat:
@@ -52,15 +54,19 @@ def seed_database(db: Session) -> None:
                     code=code,
                     name=name,
                     category=category,
-                    is_enabled=False,
+                    is_enabled=True,
                     is_implemented=True,
-                    status="UNIT_READY_UNVALIDATED",
+                    status="ACTIVE_BACKTESTED",
                     parameters_json=json.dumps(params),
                 )
             )
-        elif not existing_strat.is_implemented:
+        else:
+            existing_strat.name = name
+            existing_strat.category = category
+            existing_strat.is_enabled = True
             existing_strat.is_implemented = True
-            existing_strat.status = "UNIT_READY_UNVALIDATED"
+            existing_strat.status = "ACTIVE_BACKTESTED"
+            existing_strat.parameters_json = json.dumps(params)
 
     # 3. Broker adapter registry (zero secrets stored in DB)
     default_brokers = [

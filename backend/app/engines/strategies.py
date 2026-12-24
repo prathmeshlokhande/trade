@@ -437,27 +437,92 @@ class EnsembleStrategy(BaseStrategy):
         return self._no_trade(f"NO_CONSENSUS (CE={len(calls)}, PE={len(puts)})", df)
 
 
+class Ema50PullbackEngulfingStrategy(BaseStrategy):
+    """50 EMA Pullback + Engulfing (Smart Risk — https://youtu.be/AmaS1hOvqbU).
+
+    Rules:
+    - Trend Filter: close > EMA(50) for BUY CALL (CE); close < EMA(50) for BUY PUT (PE).
+    - Pullback: `pullback_bars` (default 1) consecutive counter-trend candle(s).
+    - Trigger: Full-body engulfing candle in the direction of the 50 EMA trend.
+    - Stop Loss: Swing low (CE) / swing high (PE) of the engulfing pattern.
+    - Target: 1:1.5 to 1:3 R:R (default 1:2.0 R:R).
+    """
+
+    strategy_id = "STR-EMA50"
+    code = "EMA50_ENGULFING"
+    name = "50 EMA Pullback + Engulfing"
+    applicable_regimes = ["BULLISH", "BEARISH"]
+    min_bars = 55
+
+    def evaluate(self, df: pd.DataFrame, context: dict[str, Any] | None = None) -> StrategySignal:
+        ema_period = int(self.params.get("ema_period", 50))
+        pb_bars = max(1, int(self.params.get("pullback_bars", 1)))
+        rr = float(self.params.get("default_rr", 2.0))
+        rr = max(1.5, min(3.0, rr))
+        if len(df) < max(self.min_bars, ema_period + pb_bars + 2):
+            return self._no_trade("INSUFFICIENT_BARS", df)
+
+        ema_series = ema(df["close"], ema_period)
+        ema_val = ema_series.iloc[-1]
+        if pd.isna(ema_val):
+            return self._no_trade("EMA50_WARMUP", df)
+
+        cur = df.iloc[-1]
+        prev = df.iloc[-2]
+        c_open, c_close, c_low, c_high = float(cur["open"]), float(cur["close"]), float(cur["low"]), float(cur["high"])
+        p_open, p_close, p_low, p_high = float(prev["open"]), float(prev["close"]), float(prev["low"]), float(prev["high"])
+        ema50 = float(ema_val)
+
+        pb_down = all(float(df["close"].iloc[-1 - k]) < float(df["open"].iloc[-1 - k]) for k in range(1, pb_bars + 1))
+        pb_up = all(float(df["close"].iloc[-1 - k]) > float(df["open"].iloc[-1 - k]) for k in range(1, pb_bars + 1))
+
+        bull_engulf = (c_close > c_open) and (p_close < p_open) and (c_close >= p_open) and (c_open <= p_close)
+        bear_engulf = (c_close < c_open) and (p_close > p_open) and (c_close <= p_open) and (c_open >= p_close)
+
+        if c_close > ema50 and pb_down and bull_engulf:
+            sl = min(c_low, p_low)
+            risk = c_close - sl
+            if risk <= 0:
+                return self._no_trade("INVALID_SWING_SL", df)
+            tp = c_close + rr * risk
+            return StrategySignal(
+                strategy_id=self.strategy_id,
+                strategy_code=self.code,
+                action="BUY CALL",
+                score=0.78,
+                entry_ref=round(c_close, 2),
+                stop_loss_ref=round(sl, 2),
+                target_ref=round(tp, 2),
+                trailing_rule="SWING_SL_AND_HYBRID_TRAILING",
+                applicable_regimes=self.applicable_regimes,
+                rationale=f"Close {c_close:.2f} > EMA50 {ema50:.2f} + {pb_bars}-bar pullback + bullish engulfing (SL swing {sl:.2f}, R:R 1:{rr:.1f}).",
+            )
+
+        if c_close < ema50 and pb_up and bear_engulf:
+            sl = max(c_high, p_high)
+            risk = sl - c_close
+            if risk <= 0:
+                return self._no_trade("INVALID_SWING_SL", df)
+            tp = c_close - rr * risk
+            return StrategySignal(
+                strategy_id=self.strategy_id,
+                strategy_code=self.code,
+                action="BUY PUT",
+                score=0.78,
+                entry_ref=round(c_close, 2),
+                stop_loss_ref=round(sl, 2),
+                target_ref=round(tp, 2),
+                trailing_rule="SWING_SL_AND_HYBRID_TRAILING",
+                applicable_regimes=self.applicable_regimes,
+                rationale=f"Close {c_close:.2f} < EMA50 {ema50:.2f} + {pb_bars}-bar pullback + bearish engulfing (SL swing {sl:.2f}, R:R 1:{rr:.1f}).",
+            )
+
+        return self._no_trade("NO_EMA50_PULLBACK_ENGULFING", df)
+
+
+# Sole active strategy across the platform, API, and live PAPER_RESEARCH scheduler.
 ALL_STRATEGIES: list[type[BaseStrategy]] = [
-    TrendFollowingStrategy,
-    MomentumStrategy,
-    OpeningRangeBreakoutStrategy,
-    SupportResistanceBreakoutStrategy,
-    VwapPullbackStrategy,
-    EmaCrossoverStrategy,
-    RsiDivergenceStrategy,
-    MacdMomentumStrategy,
-    SupertrendStrategy,
-    BollingerBandsStrategy,
-    AtrVolatilityBreakoutStrategy,
-    VolumeBreakoutStrategy,
-    OptionChainOiStrategy,
-    PcrConfirmationStrategy,
-    MeanReversionStrategy,
-    MarketRegimeStrategy,
-    MultiTimeframeStrategy,
-    FalseBreakoutDetectionStrategy,
-    VolatilityExpansionStrategy,
-    EnsembleStrategy,
+    Ema50PullbackEngulfingStrategy,
 ]
 
 

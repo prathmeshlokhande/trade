@@ -9,6 +9,7 @@ from backend.app.engines.technical_analysis import atr, ema
 
 # Strategy family buckets prevent correlated indicators from artificially inflating confidence.
 FAMILY_MAP = {
+    "EMA50_ENGULFING": "PRICE_ACTION",
     "TREND_FOLLOWING": "TREND",
     "EMA_CROSSOVER": "TREND",
     "SUPERTREND": "TREND",

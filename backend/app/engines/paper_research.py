@@ -108,7 +108,7 @@ def submit_research_entry(
     ask: float,
     volume: int = 25000,
     open_interest: int = 100000,
-    strategy_code: str = "ORB",
+    strategy_code: str = "EMA50_ENGULFING",
     exit_method: str = DEFAULT_EXIT_METHOD,
     data_source_label: str = "UPSTOX_V2_REST",
     exchange_timestamp: datetime | None = None,
@@ -176,6 +176,10 @@ def submit_research_entry(
     reasons: list[str] = []
     if bool(get_setting(db, "kill_switch_active", False)):
         reasons.append("KILL_SWITCH_ACTIVE")
+
+    # Mandatory EOD entry cutoff: NEVER open new intraday trades at or after 15:15 IST.
+    if now.astimezone(IST).time() >= DEFAULT_SQUAREOFF_IST:
+        reasons.append("EOD_ENTRY_CUTOFF_1515")
 
     inst = db.query(Instrument).filter(Instrument.symbol == symbol.upper()).first()
     if not inst or inst.symbol not in ("NIFTY", "BANKNIFTY", "SENSEX"):
@@ -307,7 +311,7 @@ def tick_research_position(
     swing_low: float | None = None,
     trend_reversed: bool = False,
     exit_method: str = DEFAULT_EXIT_METHOD,
-    strategy_code: str = "PAPER_RESEARCH_AUTO",
+    strategy_code: str = "EMA50_ENGULFING",
     data_source_label: str = "UPSTOX_V2_REST",
     now_utc: datetime | None = None,
 ) -> dict:

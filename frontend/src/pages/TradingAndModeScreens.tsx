@@ -85,7 +85,7 @@ export function StrategiesScreen() {
   };
 
   return (
-    <Panel title="Strategy Management (20 Independent Modules)" subtitle="Each strategy is isolated for independent validation prior to Ensemble combination (Phase 4)">
+    <Panel title="Strategy Management (Sole Active Strategy)" subtitle="50 EMA Pullback + Engulfing — >/< 50 EMA trend filter + pullback + engulfing candle, swing SL, 1:1.5–1:3 R:R (all other strategies removed)">
       {msg && <div className="mb-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{msg}</div>}
       <div className="overflow-x-auto">
         <table className="w-full text-left text-xs">

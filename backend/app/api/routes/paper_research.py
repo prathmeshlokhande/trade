@@ -16,7 +16,7 @@ from backend.app.engines.paper_research import (
     submit_research_entry,
     tick_research_position,
 )
-from backend.app.engines.strategies import OpeningRangeBreakoutStrategy, SupportResistanceBreakoutStrategy
+from backend.app.engines.strategies import Ema50PullbackEngulfingStrategy
 
 router = APIRouter(prefix="/api/v1/paper-research", tags=["paper-research"])
 
@@ -32,7 +32,7 @@ class ResearchEntryRequest(BaseModel):
     ask: float = Field(gt=0)
     volume: int = Field(ge=0, default=0)
     open_interest: int = Field(ge=0, default=0)
-    strategy_code: str = Field(default="ORB")
+    strategy_code: str = Field(default="EMA50_ENGULFING")
     exit_method: str = Field(default=DEFAULT_EXIT_METHOD)
     data_source_label: str = Field(default="UPSTOX_V2_REST")
     exchange_timestamp: str | None = None
@@ -99,7 +99,7 @@ def exit_method_comparison():
 
     df = pd.read_csv(csv_path).tail(600).reset_index(drop=True)
     paths = []
-    strats = [OpeningRangeBreakoutStrategy(), SupportResistanceBreakoutStrategy()]
+    strats = [Ema50PullbackEngulfingStrategy()]
     for i in range(55, len(df) - 18, 4):
         window = df.iloc[max(0, i - 60) : i + 1]
         for s in strats:

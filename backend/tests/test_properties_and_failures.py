@@ -128,7 +128,8 @@ def test_m11_m12_api_wizard_diagnostics_csv_leaderboard_auto_paper(client):
     assert imp.json()["ready_for_verified_backtest"] is False
 
     lb = client.get("/api/v1/m11-m12/leaderboard").json()
-    assert len(lb["items"]) == 20
+    assert len(lb["items"]) == 1
+    assert lb["items"][0]["code"] == "EMA50_ENGULFING"
     assert all(i["validation_status"] == "UNVALIDATED_INSUFFICIENT_DATA" for i in lb["items"])
 
     cycle = client.post("/api/v1/m11-m12/paper-auto/cycle").json()

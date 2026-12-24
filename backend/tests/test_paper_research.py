@@ -188,9 +188,17 @@ def test_zero_trades_when_no_qualifying_signals_and_auto_eod_exit(test_db_engine
     s = Session()
     assert s.query(Trade).filter(Trade.mode == "PAPER_RESEARCH").count() == 0
 
-    # Breakout => PAPER_RESEARCH opens, then 15:16 IST auto EOD closes!
-    bo_df = flat_df.copy()
-    bo_df.loc[59, ["open", "high", "low", "close"]] = [24000.0, 24250.0, 23998.0, 24240.0]
+    # Breakout (50 EMA Pullback + Bullish Engulfing) => PAPER_RESEARCH opens, then 15:16 IST auto EOD closes!
+    bo_rows = []
+    px = 24000.0
+    for i in range(58):
+        o = px
+        c = px + 8.0
+        bo_rows.append({"timestamp": start_ts + i * 300, "open": o, "high": c + 2.0, "low": o - 2.0, "close": c, "volume": 10000})
+        px = c
+    bo_rows.append({"timestamp": start_ts + 58 * 300, "open": px, "high": px + 2.0, "low": px - 14.0, "close": px - 12.0, "volume": 9000})
+    bo_rows.append({"timestamp": start_ts + 59 * 300, "open": px - 13.0, "high": px + 6.0, "low": px - 15.0, "close": px + 5.0, "volume": 18000})
+    bo_df = pd.DataFrame(bo_rows)
     s.close()
     res_bo = run_single_auto_cycle(
         force_market_open=True,
@@ -211,8 +219,20 @@ def test_zero_trades_when_no_qualifying_signals_and_auto_eod_exit(test_db_engine
     )
     s = Session()
     assert s.query(Position).filter(Position.mode == "PAPER_RESEARCH", Position.status == "OPEN").count() == 0
-    assert s.query(Trade).filter(Trade.mode == "PAPER_RESEARCH").count() == 1
+    closed_tr = s.query(Trade).filter(Trade.mode == "PAPER_RESEARCH").first()
+    assert closed_tr is not None and closed_tr.strategy_code == "EMA50_ENGULFING"
     s.close()
+
+    # After 15:15 IST, NO new entries may be opened!
+    eod_blocked = run_single_auto_cycle(
+        force_market_open=True,
+        candle_fetcher=lambda _t: bo_df,
+        option_chain_fetcher=lambda _t: chain,
+        vix_fetcher=lambda: 13.5,
+        now_utc_override=eod,
+    )
+    assert eod_blocked["decision"] == "EOD_ENTRY_CUTOFF_1515"
+    assert eod_blocked["executed"] is False
 
 
 def test_dynamic_trailing_stops_monotonic_and_exit_comparison():

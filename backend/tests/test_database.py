@@ -42,14 +42,15 @@ def test_sqlite_wal_and_foreign_keys_enabled(test_db_engine):
 
 def test_seed_is_idempotent_and_safe(db_session):
     assert db_session.query(Instrument).count() == 3
-    assert db_session.query(Strategy).count() == 20
+    assert db_session.query(Strategy).count() == 1
     assert db_session.query(BrokerConfig).count() == 5
     assert db_session.query(CapitalLedger).count() == 1
 
-    # All 20 strategies start disabled, implemented as unit-ready unvalidated modules
+    # Sole active strategy: EMA50_ENGULFING
     strategies = db_session.query(Strategy).all()
-    assert all(not s.is_enabled for s in strategies)
-    assert all(s.is_implemented for s in strategies)
+    assert strategies[0].code == "EMA50_ENGULFING"
+    assert strategies[0].is_enabled is True
+    assert strategies[0].is_implemented is True
 
     # Initial virtual capital is INR 25,000
     ledger = db_session.query(CapitalLedger).first()

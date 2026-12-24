@@ -74,13 +74,17 @@ def test_broker_endpoint_never_exposes_secrets(client):
         assert "has_api_secret" in item
 
 
-def test_strategy_registry_has_20_strategies_and_toggle(client):
+def test_strategy_registry_has_sole_ema50_engulfing_strategy(client):
     res = client.get("/api/v1/strategies")
     assert res.status_code == 200
     items = res.json()["items"]
-    assert len(items) == 20
+    assert len(items) == 1
+    assert items[0]["code"] == "EMA50_ENGULFING"
+    assert items[0]["name"] == "50 EMA Pullback + Engulfing"
+    assert items[0]["is_enabled"] is True
+    assert items[0]["is_implemented"] is True
 
-    patch_res = client.patch("/api/v1/strategies/ORB", json={"is_enabled": True})
+    patch_res = client.patch("/api/v1/strategies/EMA50_ENGULFING", json={"is_enabled": True})
     assert patch_res.status_code == 200
     assert patch_res.json()["is_enabled"] is True
     assert patch_res.json()["is_implemented"] is True

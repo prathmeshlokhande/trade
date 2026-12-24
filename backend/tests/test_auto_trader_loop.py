@@ -12,27 +12,27 @@ from backend.app.services.risk_service import set_setting
 
 
 def _breakout_df(base: float = 24000.0, jump: float = 150.0) -> pd.DataFrame:
+    """Uptrend above 50 EMA + 1-bar pullback + bullish engulfing candle."""
     rows = []
     start_ts = int(datetime(2026, 12, 21, 3, 45, tzinfo=timezone.utc).timestamp())
-    for i in range(60):
-        px = base if i < 59 else base + jump
-        rows.append(
-            {
-                "timestamp": start_ts + i * 300,
-                "open": px - 5.0,
-                "high": px + 15.0,
-                "low": px - 15.0,
-                "close": px,
-                "volume": 10000,
-            }
-        )
+    px = base
+    for i in range(58):
+        o = px
+        c = px + 8.0
+        rows.append({"timestamp": start_ts + i * 300, "open": o, "high": c + 2.0, "low": o - 2.0, "close": c, "volume": 10000})
+        px = c
+    # Pullback bar
+    rows.append({"timestamp": start_ts + 58 * 300, "open": px, "high": px + 2.0, "low": px - 14.0, "close": px - 12.0, "volume": 9000})
+    # Bullish engulfing trigger bar
+    rows.append({"timestamp": start_ts + 59 * 300, "open": px - 13.0, "high": px + 6.0, "low": px - 15.0, "close": px + 5.0, "volume": 18000})
     return pd.DataFrame(rows)
 
 
-def _verified_chain(strike: float = 24150.0, ltp: float = 120.0, expiry: str = "2026-12-24") -> dict:
+def _verified_chain(strike: float = 24150.0, ltp: float = 120.0, expiry: str = "2026-12-29") -> dict:
     return {
         "status": "VERIFIED LIVE",
         "data_provider": "UPSTOX_V2_REST",
+        "exchange_timestamp": "2026-12-21T05:00:00+00:00",
         "atm_strike": strike,
         "expiry_date": expiry,
         "pcr_oi": 1.05,
@@ -101,17 +101,18 @@ def test_auto_trader_kill_switch_rejection_logging_and_feed_failure(test_db_engi
     def boom(_t):
         raise RuntimeError("upstox offline")
 
+    now_open = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
     res_err = run_single_auto_cycle(
         force_market_open=True,
         candle_fetcher=boom,
         option_chain_fetcher=lambda _t: _verified_chain(),
         vix_fetcher=lambda: 13.5,
+        now_utc_override=now_open,
     )
     assert res_err["executed"] is False
     assert "upstox offline" in get_scheduler_status()["last_error"]
 
     # Breakout signal with real option quote exceeding strict INR 250 budget -> rejected with telemetry
-    now_open = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
     res_rej = run_single_auto_cycle(
         force_market_open=True,
         candle_fetcher=lambda _t: _breakout_df(),

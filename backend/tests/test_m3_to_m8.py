@@ -75,17 +75,14 @@ def test_m3_providers_refuse_silent_simulated_fallback(tmp_path: Path):
     assert loaded["is_live_data"] is False
 
 
-def test_m4_all_20_strategies_execute_cleanly():
+def test_m4_sole_active_strategy_executes_cleanly():
     df = _make_df(80)
     strategies = build_all_strategies()
-    assert len(strategies) == 20
-    ids = set()
-    for s in strategies:
-        sig = s.evaluate(df, {"vix": 13.5, "pcr_oi": 1.3, "ce_oi_change": 1000, "pe_oi_change": 5000, "htf_bias": "BULLISH"})
-        assert sig.strategy_id not in ids
-        ids.add(sig.strategy_id)
-        assert sig.action in ("BUY CALL", "BUY PUT", "HOLD", "EXIT", "NO TRADE")
-        assert 0.0 <= sig.score <= 1.0
+    assert len(strategies) == 1
+    assert strategies[0].code == "EMA50_ENGULFING"
+    sig = strategies[0].evaluate(df, {"vix": 13.5, "pcr_oi": 1.3})
+    assert sig.action in ("BUY CALL", "BUY PUT", "HOLD", "EXIT", "NO TRADE")
+    assert 0.0 <= sig.score <= 1.0
 
 
 def test_m4_strategy_selector_deduplicates_families_and_explains():
