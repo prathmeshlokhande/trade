@@ -178,6 +178,7 @@ def execute_demo_order(
     strategy_code: str = "DEMO_AUTO",
     idempotency_key: str | None = None,
     market_data_source: str = "SIMULATED_MARKET_DATA",
+    lot_size_override: int | None = None,
     is_test_fixture: bool = False,
     sandbox_client: UpstoxSandboxClient | None = None,
     now_utc: datetime | None = None,
@@ -199,6 +200,7 @@ def execute_demo_order(
 
     open_count = db.query(Position).filter(Position.mode == "DEMO", Position.status == "OPEN").count()
     trades_today, daily_loss = _demo_daily_counters(db, now)
+    eff_lot_size = int(lot_size_override) if (lot_size_override and int(lot_size_override) > 0) else int(inst.lot_size)
 
     validation = validate_trade_setup(
         mode="PAPER",  # Never LIVE
@@ -213,7 +215,7 @@ def execute_demo_order(
         ask=ask,
         volume=25000,
         open_interest=150000,
-        lot_size=inst.lot_size,
+        lot_size=eff_lot_size,
         available_capital=available,
         max_risk_inr=risk["max_risk_per_trade_inr"],
         min_net_rr=risk["min_risk_reward_ratio"],
@@ -249,7 +251,7 @@ def execute_demo_order(
         trading_symbol=trading_symbol,
         side="BUY",
         quantity=qty,
-        lot_size=inst.lot_size,
+        lot_size=eff_lot_size,
         price=entry_price,
         mode="DEMO",
         stop_loss=stop_loss_price,
@@ -289,7 +291,7 @@ def execute_demo_order(
         strike=strike,
         expiry_date=expiry_date,
         quantity=qty,
-        lot_size=inst.lot_size,
+        lot_size=eff_lot_size,
         strategy_code=strategy_code,
         verification_status=market_data_source,
         avg_entry_price=entry_price,

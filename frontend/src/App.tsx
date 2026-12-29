@@ -44,25 +44,30 @@ export default function App() {
 
     const dispose = createStreamWebSocket(
       (msg) => {
-        const envelope = msg as { payload?: WatchQuote[] };
+        const envelope = msg as { payload?: WatchQuote[]; live_paper?: LivePaperSnapshot };
         if (Array.isArray(envelope.payload)) {
           setQuotes(envelope.payload);
         }
+        if (envelope.live_paper && envelope.live_paper.mode === selectedMode) {
+          setLivePaper(envelope.live_paper);
+        }
       },
       setWsConnected,
+      selectedMode,
     );
 
     return () => {
       dispose();
     };
-  }, [refreshOverview]);
+  }, [refreshOverview, selectedMode]);
 
   const marketOpen = Boolean(overview?.cards.market_status.is_open);
+  const hasOpenTrade = (livePaper?.summary.open_positions ?? 0) > 0;
   useEffect(() => {
-    const intervalMs = marketOpen ? 5000 : 15000;
+    const intervalMs = hasOpenTrade ? 3000 : marketOpen ? 5000 : 15000;
     const poll = window.setInterval(refreshOverview, intervalMs);
     return () => window.clearInterval(poll);
-  }, [refreshOverview, marketOpen]);
+  }, [refreshOverview, marketOpen, hasOpenTrade]);
 
   const renderScreen = () => {
     switch (activeScreen) {
@@ -98,7 +103,15 @@ export default function App() {
       case "backtesting":
         return <BacktestingScreen />;
       case "paper-trading":
-        return <PaperTradingScreen mode={overview?.cards.operating_mode ?? selectedMode} onModeChanged={refreshOverview} />;
+        return (
+          <PaperTradingScreen
+            mode={overview?.cards.operating_mode ?? selectedMode}
+            selectedMode={selectedMode}
+            livePaper={livePaper}
+            onSelectMode={setSelectedMode}
+            onModeChanged={refreshOverview}
+          />
+        );
       case "live-trading":
         return <LiveTradingScreen />;
       case "risk":

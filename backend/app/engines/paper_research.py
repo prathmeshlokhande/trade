@@ -34,6 +34,45 @@ MAX_TRADES_PER_DAY: int | None = None  # SIGNAL-BASED UNLIMITED (no arbitrary da
 MAX_SIMULTANEOUS_POSITIONS = 1
 DEFAULT_EXIT_METHOD = "HYBRID_TRAILING"
 
+# Live WS option subscription map & throttled MTM write tracker.
+_open_position_instrument_keys: dict[int, str] = {}
+_last_ws_mtm_write_ts: dict[int, float] = {}
+
+
+def update_open_position_from_ws_tick(instrument_key: str, record: dict) -> bool:
+    """Immediately persist verified Upstox V3 WS option LTP & unrealized P&L (throttled ~1s)."""
+    import time
+    from backend.app.db.session import SessionLocal
+
+    ltp = record.get("ltp")
+    if ltp is None or float(ltp) <= 0:
+        return False
+    pos_ids = [pid for pid, ikey in list(_open_position_instrument_keys.items()) if ikey == instrument_key]
+    if not pos_ids:
+        return False
+    now_mono = time.monotonic()
+    updated_any = False
+    db = SessionLocal()
+    try:
+        for pid in pos_ids:
+            if now_mono - _last_ws_mtm_write_ts.get(pid, 0.0) < 0.9:
+                continue
+            pos = db.query(Position).filter(Position.id == pid, Position.status == "OPEN").first()
+            if not pos:
+                _open_position_instrument_keys.pop(pid, None)
+                continue
+            pos.current_price = round(float(ltp), 2)
+            pos.unrealized_pnl = round((pos.current_price - float(pos.avg_entry_price)) * int(pos.quantity), 2)
+            if record.get("data_provider"):
+                pos.verification_status = str(record["data_provider"])
+            _last_ws_mtm_write_ts[pid] = now_mono
+            updated_any = True
+        if updated_any:
+            db.commit()
+    finally:
+        db.close()
+    return updated_any
+
 
 def assert_not_live(requested_mode: str | None = None) -> None:
     if requested_mode and requested_mode.upper() == "LIVE":
@@ -113,6 +152,7 @@ def submit_research_entry(
     data_source_label: str = "UPSTOX_V2_REST",
     exchange_timestamp: datetime | None = None,
     lot_size_verified: bool = False,
+    instrument_key: str | None = None,
     idempotency_key: str | None = None,
     signal_bar_ts: int | None = None,
     requested_mode: str = MODE_NAME,
@@ -202,6 +242,9 @@ def submit_research_entry(
     if volume < 500 or open_interest < 1000:
         reasons.append("ILLIQUID_CONTRACT")
 
+    def _get_open_pos_key_map() -> dict[int, str]:
+        return _open_position_instrument_keys
+
     open_count = db.query(Position).filter(Position.mode == MODE_NAME, Position.status == "OPEN").count()
     if open_count >= MAX_SIMULTANEOUS_POSITIONS:
         reasons.append("MAX_SIMULTANEOUS_POSITIONS")
@@ -288,12 +331,19 @@ def submit_research_entry(
         f"ENTERED {trading_symbol} via {strategy_code} [{method}] qty={qty} @ {entry_price:.2f}, SL={technical_stop_loss:.2f} [{data_source_label}]",
     )
     db.commit()
+    if instrument_key:
+        _open_position_instrument_keys[pos.id] = instrument_key
+        feed_manager.subscribe_option_contract(
+            instrument_key,
+            {"position_id": pos.id, "mode": MODE_NAME, "symbol": inst.symbol, "trading_symbol": trading_symbol},
+        )
     return {
         "accepted": True,
         "duplicate": False,
         "mode": MODE_NAME,
         "order_id": order.id,
         "position_id": pos.id,
+        "instrument_key": instrument_key,
         "trading_symbol": trading_symbol,
         "strategy_code": strategy_code,
         "exit_method": method,
@@ -406,6 +456,16 @@ def tick_research_position(
             f"EXITED {pos.trading_symbol} ({res['exit_reason']}): gross {gross:+.2f}, cost {chg['total_all_in_cost']:.2f}, net {net:+.2f} [{data_source_label}]",
         )
         db.commit()
+        old_ikey = _open_position_instrument_keys.pop(pos.id, None)
+        _last_ws_mtm_write_ts.pop(pos.id, None)
+        if old_ikey:
+            from backend.app.engines.upstox_market_data import feed_manager
+            feed_manager.unsubscribe_option_contract(old_ikey)
+        try:
+            from backend.app.db.backup import create_ledger_backup
+            create_ledger_backup(db)
+        except Exception:
+            pass
         return {
             "action": "CLOSED",
             "exit_reason": res["exit_reason"],
@@ -488,9 +548,12 @@ def _serialize_open_position(
 
 
 def _serialize_closed_trade(t: Trade, inst_map: dict[int, Instrument], trade_number: int) -> dict:
+    from backend.app.engines.upstox_market_data import feed_manager
+
     inst = inst_map.get(t.instrument_id)
     symbol = inst.symbol if inst else t.trading_symbol.split(" ")[0]
-    lot_sz = int(inst.lot_size) if inst and inst.lot_size else int(t.quantity)
+    verified_meta = feed_manager.verified_instruments.get(symbol.upper())
+    lot_sz = int(verified_meta["lot_size"]) if (verified_meta and verified_meta.get("lot_size")) else int(t.quantity)
     entry_dt = t.entry_ts if t.entry_ts.tzinfo else t.entry_ts.replace(tzinfo=timezone.utc)
     exit_dt = t.exit_ts if t.exit_ts.tzinfo else t.exit_ts.replace(tzinfo=timezone.utc)
     return {
@@ -586,28 +649,40 @@ def build_live_paper_snapshot(db: Session, mode: str = MODE_NAME) -> dict:
     for offset, p in enumerate(reversed(open_positions), start=1):
         inst = inst_map.get(p.instrument_id)
         sym = inst.symbol if inst else ""
-        open_trades.append(
-            _serialize_open_position(
-                p,
-                inst_map,
-                trade_number=len(trades_asc) + offset,
-                fallback_source=fallback_src,
-                exchange_ts=wl_exch_map.get(sym),
-            )
+        opt_ikey = _open_position_instrument_keys.get(p.id)
+        opt_tick = feed_manager.get_live_option_tick(opt_ikey) if opt_ikey else None
+        exch_ts = (opt_tick or {}).get("exchange_timestamp") or wl_exch_map.get(sym)
+        serialized = _serialize_open_position(
+            p,
+            inst_map,
+            trade_number=len(trades_asc) + offset,
+            fallback_source=fallback_src,
+            exchange_ts=exch_ts,
         )
+        serialized["instrument_key"] = opt_ikey
+        serialized["feed_mode"] = "UPSTOX_V3_WS_LIVE" if opt_tick else ("REST_POLL" if wl.get("token_configured") else "DATA_UNAVAILABLE")
+        open_trades.append(serialized)
     open_trades.reverse()
 
     all_trades = [_serialize_closed_trade(t, inst_map, trade_num_map[t.id]) for t in trades_desc[:500]]
     recently_closed = all_trades[:10]
 
     today_ist = datetime.now(timezone.utc).astimezone(IST).date()
-    trades_today_closed = sum(
-        1 for t in trades_desc if (t.entry_ts if t.entry_ts.tzinfo else t.entry_ts.replace(tzinfo=timezone.utc)).astimezone(IST).date() == today_ist
-    )
+    today_closed_rows = [
+        t for t in trades_desc
+        if (t.exit_ts if t.exit_ts.tzinfo else t.exit_ts.replace(tzinfo=timezone.utc)).astimezone(IST).date() == today_ist
+    ]
+    trades_today_closed = len(today_closed_rows)
     trades_today_open = sum(
         1 for p in open_positions if (p.opened_at if p.opened_at.tzinfo else p.opened_at.replace(tzinfo=timezone.utc)).astimezone(IST).date() == today_ist
     )
     trades_today = trades_today_closed + trades_today_open
+
+    today_wins = [float(t.net_pnl) for t in today_closed_rows if t.net_pnl > 0]
+    today_losses = [float(t.net_pnl) for t in today_closed_rows if t.net_pnl < 0]
+    today_gross_profit = round(sum(float(t.gross_pnl) for t in today_closed_rows if t.gross_pnl > 0), 2)
+    today_gross_loss = round(abs(sum(float(t.gross_pnl) for t in today_closed_rows if t.gross_pnl < 0)), 2)
+    today_charges = round(sum(float(t.total_charges) for t in today_closed_rows), 2)
 
     gross_profit = round(sum(float(t.gross_pnl) for t in trades_desc if t.gross_pnl > 0), 2)
     gross_loss = round(abs(sum(float(t.gross_pnl) for t in trades_desc if t.gross_pnl < 0)), 2)
@@ -620,14 +695,7 @@ def build_live_paper_snapshot(db: Session, mode: str = MODE_NAME) -> dict:
     invested_capital = round(sum(float(p.deployed_capital) for p in open_positions), 2)
     available_capital = round(max(0.0, current_capital - invested_capital), 2)
 
-    today_realized_net = round(
-        sum(
-            float(t.net_pnl)
-            for t in trades_desc
-            if (t.exit_ts if t.exit_ts.tzinfo else t.exit_ts.replace(tzinfo=timezone.utc)).astimezone(IST).date() == today_ist
-        ),
-        2,
-    )
+    today_realized_net = round(sum(float(t.net_pnl) for t in today_closed_rows), 2)
 
     net_wins = [float(t.net_pnl) for t in trades_desc if t.net_pnl > 0]
     net_losses = [float(t.net_pnl) for t in trades_desc if t.net_pnl < 0]
@@ -708,6 +776,19 @@ def build_live_paper_snapshot(db: Session, mode: str = MODE_NAME) -> dict:
             "net_profit": realized_net_pnl,
             "todays_pnl": round(today_realized_net + unrealized_est_net, 2),
             "today_realized_pnl": today_realized_net,
+            "today_closed_trades": trades_today_closed,
+            "today_open_trades": trades_today_open,
+            "today_winning_trades": len(today_wins),
+            "today_losing_trades": len(today_losses),
+            "today_gross_profit": today_gross_profit,
+            "today_gross_loss": today_gross_loss,
+            "today_charges": today_charges,
+            "today_win_rate_pct": round((len(today_wins) / trades_today_closed) * 100.0, 2) if trades_today_closed > 0 else None,
+            "open_trade_feed_mode": (
+                "UPSTOX_V3_WS_LIVE"
+                if any(ot.get("feed_mode") == "UPSTOX_V3_WS_LIVE" for ot in open_trades)
+                else ("REST_POLL" if open_trades and wl.get("token_configured") else ("DATA_UNAVAILABLE" if open_trades else "IDLE"))
+            ),
             "unrealized_gross_pnl": unrealized_gross,
             "estimated_open_charges": est_open_charges,
             "unrealized_pnl": unrealized_est_net,
@@ -729,6 +810,16 @@ def build_live_paper_snapshot(db: Session, mode: str = MODE_NAME) -> dict:
         "open_trades": open_trades,
         "recently_closed": recently_closed,
         "all_trades": all_trades,
+        "eod_summary": {
+            "date_ist": today_ist.isoformat(),
+            "finalized_trades_today": trades_today_closed,
+            "today_realized_net_pnl": today_realized_net,
+            "today_charges": today_charges,
+            "daily_capital_balance": current_capital,
+            "today_win_rate_pct": round((len(today_wins) / trades_today_closed) * 100.0, 2) if trades_today_closed > 0 else None,
+            "max_drawdown_pct": round(max_dd, 2) if trades_desc else None,
+            "note": "EOD summary finalizes daily reporting; live trades & MTM always stream intraday before close.",
+        },
         "updated_at_utc": datetime.now(timezone.utc).isoformat(),
     }
 

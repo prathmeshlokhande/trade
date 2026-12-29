@@ -46,6 +46,8 @@ export function LivePaperTradingPanel({
   const openTrades: LiveOpenTrade[] = snapshot.open_trades ?? [];
   const recentlyClosed: LiveClosedTrade[] = snapshot.recently_closed ?? [];
   const allTrades: LiveClosedTrade[] = snapshot.all_trades ?? [];
+  const eod = snapshot.eod_summary;
+  const feedModeLabel = s.open_trade_feed_mode ?? (openTrades.length > 0 ? "REST_POLL" : "IDLE");
 
   return (
     <div className="space-y-4">
@@ -76,6 +78,11 @@ export function LivePaperTradingPanel({
               </div>
             )}
             <DataStatusBadge status={di.status} />
+            {openTrades.length > 0 && (
+              <Badge variant={feedModeLabel === "UPSTOX_V3_WS_LIVE" ? "good" : "warn"}>
+                {feedModeLabel === "UPSTOX_V3_WS_LIVE" ? "● LIVE TICK STREAM" : feedModeLabel}
+              </Badge>
+            )}
             <Badge variant={s.reconciliation_ok ? "good" : "warn"}>
               {s.reconciliation_ok ? "LEDGER RECONCILED" : `DIFF ${formatINR(s.reconciliation_diff)}`}
             </Badge>
@@ -90,43 +97,19 @@ export function LivePaperTradingPanel({
           </div>
         }
       >
-        {/* 2. Today's Trade Summary & Live P&L */}
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
-          <KpiCard label="Trades Today" value={String(s.trades_today)} sub={`${s.open_positions} open • ${s.closed_positions} closed`} />
-          <KpiCard label="Wins / Losses" value={`${s.winning_trades} / ${s.losing_trades}`} sub={`Win Rate: ${s.win_rate_pct !== null ? `${s.win_rate_pct}%` : "N/A"}`} />
-          <KpiCard label="Realized Net P&L" value={formatINR(s.realized_pnl)} sub={`Charges: ${formatINR(s.total_charges)}`} tone={s.realized_pnl >= 0 ? "good" : "bad"} />
-          <KpiCard
-            label="Est. Unrealized P&L"
-            value={formatINR(s.unrealized_pnl)}
-            sub={`Gross: ${formatINR(s.unrealized_gross_pnl)} • Est. chg: ${formatINR(s.estimated_open_charges)}`}
-            tone={s.unrealized_pnl >= 0 ? "info" : "warn"}
-          />
-          <KpiCard label="Total Net P&L" value={formatINR(s.total_net_pnl)} sub="Realized + est. unrealized" tone={s.total_net_pnl >= 0 ? "good" : "bad"} />
-          <KpiCard
-            label="Available / Invested"
-            value={formatINR(s.available_capital)}
-            sub={`Deployed: ${formatINR(s.invested_capital)}`}
-            tone="info"
-          />
-        </div>
-
-        <div className="mt-2.5 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
-          <KpiCard label="Gross Profit" value={formatINR(s.gross_profit)} tone="good" />
-          <KpiCard label="Gross Loss" value={formatINR(s.gross_loss)} tone={s.gross_loss > 0 ? "bad" : "default"} />
-          <KpiCard label="Gross PF" value={s.gross_profit_factor !== null ? String(s.gross_profit_factor) : "N/A"} sub="Pre-charge" />
-          <KpiCard label="Net PF" value={s.net_profit_factor !== null ? String(s.net_profit_factor) : "N/A"} sub="Post-charge" />
-          <KpiCard label="Max Drawdown" value={s.max_drawdown_pct !== null ? `${s.max_drawdown_pct}%` : "N/A"} sub={`Mode: ${snapshot.mode}`} />
-          <KpiCard label="Current Capital" value={formatINR(s.current_capital)} sub={`Start: ${formatINR(s.starting_capital)}`} tone="info" />
-        </div>
-
-        {/* 1. Active / Open Trades (All 20 Fields) */}
-        <div className="mt-5">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-sky-300">
-              1. Active / Open Trades ({openTrades.length})
+        {/* 1. Active / Open Trades (All 20+ Fields) — ALWAYS FIRST for instant live visibility */}
+        <div>
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <h4 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-sky-300">
+              <span>1. Active / Open Trades ({openTrades.length})</span>
+              {openTrades.length > 0 && (
+                <span className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" /> STREAMING
+                </span>
+              )}
             </h4>
             <span className="text-[10px] text-slate-400">
-              Unrealized values are marked ESTIMATED until exited • Updated {fmtTsIST(snapshot.updated_at_utc)}
+              Auto-updates via WebSocket push (1s while open) • Unrealized P&amp;L is ESTIMATED until exited • Updated {fmtTsIST(snapshot.updated_at_utc)}
             </span>
           </div>
           {openTrades.length === 0 ? (
@@ -136,7 +119,7 @@ export function LivePaperTradingPanel({
             />
           ) : (
             <div className="overflow-x-auto rounded-lg border border-terminal-border">
-              <table className="w-full min-w-[1380px] text-left text-[11px]">
+              <table className="w-full min-w-[1440px] text-left text-[11px]">
                 <thead className="bg-terminal-surface text-terminal-muted">
                   <tr>
                     <th className="px-2.5 py-2">ID / #</th>
@@ -156,9 +139,9 @@ export function LivePaperTradingPanel({
                     <th className="px-2.5 py-2">Deployed</th>
                     <th className="px-2.5 py-2">Est. Chg</th>
                     <th className="px-2.5 py-2">Unreal. Gross</th>
-                    <th className="px-2.5 py-2">Est. Net P&L</th>
+                    <th className="px-2.5 py-2">Est. Net P&amp;L</th>
                     <th className="px-2.5 py-2">Status</th>
-                    <th className="px-2.5 py-2">Source</th>
+                    <th className="px-2.5 py-2">Feed / Source</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-terminal-border/60">
@@ -183,13 +166,52 @@ export function LivePaperTradingPanel({
                       <td className={`px-2.5 py-2 tabular-nums font-medium ${pnlClass(t.unrealized_gross_pnl)}`}>{formatINR(t.unrealized_gross_pnl)}</td>
                       <td className={`px-2.5 py-2 tabular-nums font-semibold ${pnlClass(t.estimated_net_pnl)}`}>{formatINR(t.estimated_net_pnl)}</td>
                       <td className="px-2.5 py-2"><Badge variant="paper">{t.status}</Badge></td>
-                      <td className="px-2.5 py-2"><DataStatusBadge status={t.data_source} /></td>
+                      <td className="px-2.5 py-2 whitespace-nowrap"><DataStatusBadge status={t.feed_mode === "UPSTOX_V3_WS_LIVE" ? "VERIFIED LIVE" : t.data_source} /></td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
           )}
+        </div>
+
+        {/* 2. Live Daily Profit & Loss */}
+        <div className="mt-5">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+              2. Live Daily Profit &amp; Loss ({eod?.date_ist ?? "IST"})
+            </h4>
+            <span className="text-[10px] text-slate-400">
+              Today&apos;s metrics strictly separated from lifetime ledger totals
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            <KpiCard label="Trades Today" value={String(s.trades_today)} sub={`${s.open_positions} open • ${s.today_closed_trades ?? 0} closed`} />
+            <KpiCard label="Today W / L" value={`${s.today_winning_trades ?? 0} / ${s.today_losing_trades ?? 0}`} sub={`Today WR: ${s.today_win_rate_pct !== null && s.today_win_rate_pct !== undefined ? `${s.today_win_rate_pct}%` : "N/A"}`} />
+            <KpiCard label="Today Realized Net" value={formatINR(s.today_realized_pnl)} sub={`Charges: ${formatINR(s.today_charges ?? 0)}`} tone={s.today_realized_pnl >= 0 ? "good" : "bad"} />
+            <KpiCard
+              label="Est. Unrealized Net"
+              value={formatINR(s.unrealized_pnl)}
+              sub={`Gross: ${formatINR(s.unrealized_gross_pnl)} • Est. chg: ${formatINR(s.estimated_open_charges)}`}
+              tone={s.unrealized_pnl >= 0 ? "info" : "warn"}
+            />
+            <KpiCard label="Combined Daily Net" value={formatINR(s.todays_pnl)} sub="Today realized + est. unrealized" tone={s.todays_pnl >= 0 ? "good" : "bad"} />
+            <KpiCard
+              label="Available / Invested"
+              value={formatINR(s.available_capital)}
+              sub={`Deployed: ${formatINR(s.invested_capital)}`}
+              tone="info"
+            />
+          </div>
+
+          <div className="mt-2.5 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            <KpiCard label="Lifetime Gross Profit" value={formatINR(s.gross_profit)} tone="good" />
+            <KpiCard label="Lifetime Gross Loss" value={formatINR(s.gross_loss)} tone={s.gross_loss > 0 ? "bad" : "default"} />
+            <KpiCard label="Lifetime Net P&L" value={formatINR(s.realized_pnl)} sub={`Charges: ${formatINR(s.total_charges)}`} tone={s.realized_pnl >= 0 ? "good" : "bad"} />
+            <KpiCard label="Gross PF / Net PF" value={`${s.gross_profit_factor ?? "N/A"} / ${s.net_profit_factor ?? "N/A"}`} sub="Pre-charge / Post-charge" />
+            <KpiCard label="Max Drawdown" value={s.max_drawdown_pct !== null ? `${s.max_drawdown_pct}%` : "N/A"} sub={`${s.total_trades} closed • ${s.winning_trades}W/${s.losing_trades}L`} />
+            <KpiCard label="Current Capital" value={formatINR(s.current_capital)} sub={`Start: ${formatINR(s.starting_capital)}`} tone="info" />
+          </div>
         </div>
 
         {/* 3. Recently Closed Trades */}
@@ -219,6 +241,25 @@ export function LivePaperTradingPanel({
             ) : (
               <ClosedTradesTable trades={allTrades} />
             )}
+          </div>
+        )}
+
+        {/* 5. End-of-Day Summary */}
+        {eod && (
+          <div className="mt-5 rounded-lg border border-terminal-border/80 bg-terminal-surface/60 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold uppercase tracking-wider text-slate-300">
+                5. End-of-Day Summary ({eod.date_ist})
+              </span>
+              <span className="text-[10px] text-slate-400">{eod.note}</span>
+            </div>
+            <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-5">
+              <div><span className="text-terminal-muted">Finalized Trades:</span> <b className="text-slate-100">{eod.finalized_trades_today}</b></div>
+              <div><span className="text-terminal-muted">Daily Net P&amp;L:</span> <b className={pnlClass(eod.today_realized_net_pnl)}>{formatINR(eod.today_realized_net_pnl)}</b></div>
+              <div><span className="text-terminal-muted">Daily Charges:</span> <b className="text-slate-100">{formatINR(eod.today_charges)}</b></div>
+              <div><span className="text-terminal-muted">Daily Balance:</span> <b className="text-sky-300">{formatINR(eod.daily_capital_balance)}</b></div>
+              <div><span className="text-terminal-muted">Today WR / Max DD:</span> <b className="text-slate-100">{eod.today_win_rate_pct ?? "N/A"}% / {eod.max_drawdown_pct ?? "N/A"}%</b></div>
+            </div>
           </div>
         )}
       </Panel>

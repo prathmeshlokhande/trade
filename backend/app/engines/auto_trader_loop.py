@@ -26,6 +26,7 @@ from backend.app.engines.paper_research import (
     MODE_NAME as RESEARCH_MODE_NAME,
     submit_research_entry,
     tick_research_position,
+    update_open_position_from_ws_tick,
 )
 from backend.app.engines.strategies import ALL_STRATEGIES
 from backend.app.engines.upstox_market_data import (
@@ -179,6 +180,7 @@ def _find_verified_atm_leg(chain: dict[str, Any], option_type: str) -> dict[str,
     if ltp is None or ltp <= 0 or bid is None or bid <= 0 or ask is None or ask < bid or oi is None:
         return None
     return {
+        "instrument_key": leg.get("instrument_key"),
         "strike": float(atm_row["strike"]),
         "expiry_date": atm_row.get("expiry_date") or chain.get("expiry_date"),
         "ltp": float(ltp),
@@ -356,6 +358,7 @@ def run_single_auto_cycle(
                         ask=leg["ask"],
                         strategy_code=strat.code,
                         market_data_source=chain.get("data_provider", "UPSTOX_V2_REST"),
+                        lot_size_override=(feed_manager.verified_instruments.get(sym.upper()) or {}).get("lot_size"),
                         now_utc=now_utc,
                     )
                     if res.get("accepted"):
@@ -453,6 +456,7 @@ def run_single_auto_cycle(
                             exit_method=DEFAULT_EXIT_METHOD,
                             data_source_label=chain_r.get("data_provider", "UPSTOX_V2_REST"),
                             exchange_timestamp=_to_utc_dt(chain_r.get("exchange_timestamp")),
+                            instrument_key=leg_r.get("instrument_key"),
                             signal_bar_ts=latest_ts_r,
                             now_utc=now_utc,
                         )
@@ -514,6 +518,8 @@ async def start_auto_trader_background_task() -> None:
     _state["running"] = True
     _state["started_at_ist"] = now_ist.isoformat()
     _state["last_heartbeat_ist"] = now_ist.isoformat()
+    # Wire real-time Upstox V3 WS option ticks directly into live open-position MTM.
+    feed_manager.on_option_tick = update_open_position_from_ws_tick
 
     db = SessionLocal()
     try:
@@ -521,7 +527,7 @@ async def start_auto_trader_background_task() -> None:
             db,
             "INFO",
             "auto_trader",
-            f"Auto PAPER/DEMO scheduler started (Upstox read-only required, NO fake option proxies, LIVE_TRADING_ENABLED=false)",
+            f"Auto PAPER/DEMO scheduler started (Upstox read-only required, WS option MTM enabled, fast 5s open-trade monitor, LIVE_TRADING_ENABLED=false)",
         )
         db.commit()
     finally:
@@ -537,8 +543,19 @@ async def start_auto_trader_background_task() -> None:
                 _state["restarts_recovered"] += 1
                 _state["last_error"] = f"WATCHDOG_RECOVERED: {type(exc).__name__}: {exc}"
                 logger.exception("Watchdog recovered auto-trader loop")
+            has_open = False
+            try:
+                db_chk = SessionLocal()
+                try:
+                    has_open = db_chk.query(Position).filter(Position.status == "OPEN").count() > 0
+                finally:
+                    db_chk.close()
+            except Exception:
+                pass
             backoff = min(30, 5 * _state["consecutive_errors"]) if _state["consecutive_errors"] > 0 else 0
-            await asyncio.sleep(max(15, settings.auto_paper_poll_seconds) + backoff)
+            # Fast 5s monitoring while ANY trade is OPEN; normal poll interval when flat.
+            base_sleep = 5 if has_open else max(15, settings.auto_paper_poll_seconds)
+            await asyncio.sleep(base_sleep + backoff)
     except asyncio.CancelledError:
         _state["running"] = False
         logger.info("Auto PAPER/DEMO scheduler stopped.")

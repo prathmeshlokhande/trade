@@ -251,7 +251,19 @@ export function BacktestingScreen() {
   );
 }
 
-export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onModeChanged: () => void }) {
+export function PaperTradingScreen({
+  mode,
+  selectedMode,
+  livePaper,
+  onSelectMode,
+  onModeChanged,
+}: {
+  mode: string;
+  selectedMode: TradingMode;
+  livePaper: LivePaperSnapshot | null;
+  onSelectMode: (m: TradingMode) => void;
+  onModeChanged: () => void;
+}) {
   const [msg, setMsg] = useState("");
   const [demo, setDemo] = useState<Record<string, unknown> | null>(null);
   const [autoStatus, setAutoStatus] = useState<Record<string, unknown> | null>(null);
@@ -266,7 +278,7 @@ export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onMo
   useEffect(() => {
     loadDemo();
     safeFetchJson<{ data_source?: string; entries_tested?: number; rankings?: Array<Record<string, unknown>> }>("/api/v1/paper-research/exit-comparison").then(setExitCmp).catch(() => {});
-    const t = window.setInterval(loadDemo, 15000);
+    const t = window.setInterval(loadDemo, 3000);
     return () => window.clearInterval(t);
   }, []);
 
@@ -292,12 +304,23 @@ export function PaperTradingScreen({ mode, onModeChanged }: { mode: string; onMo
 
   return (
     <div className="space-y-4">
+      <LivePaperTradingPanel
+        snapshot={livePaper}
+        selectedMode={selectedMode}
+        onSelectMode={onSelectMode}
+        onRefresh={() => {
+          loadDemo();
+          onModeChanged();
+        }}
+      />
       <Panel
         title="UNRESTRICTED PAPER RESEARCH MODE"
         subtitle="Isolated ₹25,000 ledger • Max Risk/Trade: DISABLED • Max Daily Loss: DISABLED • Trades/Day: UNLIMITED (Signal-Based) • 1 Open Max • Dynamic Exits • 15:15 IST EOD • LIVE LOCKED OFF"
         right={
           <div className="flex flex-wrap gap-2">
-            <Badge variant="warn">{String(rData.status ?? "DATA UNAVAILABLE")}</Badge>
+            <Badge variant={rData.status === "VERIFIED LIVE" ? "good" : rData.status === "DELAYED" ? "paper" : "warn"}>
+              {String(rData.status ?? livePaper?.data_integrity.status ?? "DATA UNAVAILABLE")}
+            </Badge>
             <Badge variant="simulated">UNRESTRICTED PAPER RESEARCH</Badge>
           </div>
         }

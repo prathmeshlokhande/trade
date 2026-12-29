@@ -931,10 +931,42 @@ class UpstoxV3FeedManager:
         self.instrument_master_count: int = 0
         self.verified_instruments: dict[str, dict[str, Any]] = {}
         self.duplicate_ticks_rejected: int = 0
+        # Dynamic option-contract WS subscriptions for real-time open-trade MTM.
+        self.active_option_subscriptions: dict[str, dict[str, Any]] = {}
+        self._pending_sub_keys: set[str] = set()
+        self._pending_unsub_keys: set[str] = set()
+        self.on_option_tick: Any = None
+
+    def subscribe_option_contract(self, instrument_key: str | None, meta: dict[str, Any] | None = None) -> None:
+        if not instrument_key:
+            return
+        ikey = str(instrument_key).strip()
+        if not ikey:
+            return
+        self.active_option_subscriptions[ikey] = {**(meta or {}), "instrument_key": ikey}
+        self._pending_unsub_keys.discard(ikey)
+        self._pending_sub_keys.add(ikey)
+
+    def unsubscribe_option_contract(self, instrument_key: str | None) -> None:
+        if not instrument_key:
+            return
+        ikey = str(instrument_key).strip()
+        self.active_option_subscriptions.pop(ikey, None)
+        self._pending_sub_keys.discard(ikey)
+        self._pending_unsub_keys.add(ikey)
+
+    def get_live_option_tick(self, instrument_key: str | None) -> dict[str, Any] | None:
+        if not instrument_key:
+            return None
+        return self.ticks.get(str(instrument_key).strip())
 
     def reset_for_tests(self) -> None:
         self.ticks.clear()
         self.option_chain_cache.clear()
+        self.active_option_subscriptions.clear()
+        self._pending_sub_keys.clear()
+        self._pending_unsub_keys.clear()
+        self.on_option_tick = None
         self.ws_connected = False
         self.ws_state = "CREDENTIALS_REQUIRED" if not self.client.is_configured() else "DISCONNECTED"
         self.reconnect_attempts = 0
@@ -1021,6 +1053,11 @@ class UpstoxV3FeedManager:
             )
             self.ticks[sym] = record
             accepted += 1
+            if ikey in self.active_option_subscriptions and callable(self.on_option_tick):
+                try:
+                    self.on_option_tick(ikey, record)
+                except Exception as cb_exc:
+                    logger.debug("on_option_tick callback error for %s: %s", ikey, cb_exc)
 
         if accepted > 0:
             self.last_ws_message_ts = recv
@@ -1180,16 +1217,18 @@ async def start_upstox_ws_background_task() -> None:
                     feed_manager.ws_state = "CONNECTED"
                     feed_manager.last_error = ""
                     backoff = 1.0
+                    sub_keys = list(dict.fromkeys(keys + list(feed_manager.active_option_subscriptions.keys())))
                     sub_msg = {
                         "guid": str(uuid.uuid4()),
                         "method": "sub",
                         "data": {
                             "mode": get_settings().upstox_ws_mode or "full",
-                            "instrumentKeys": keys,
+                            "instrumentKeys": sub_keys,
                         },
                     }
                     await ws.send(json.dumps(sub_msg).encode("utf-8"))
-                    logger.info("Connected to Upstox Market Data Feed V3 (%d instruments).", len(keys))
+                    feed_manager._pending_sub_keys.clear()
+                    logger.info("Connected to Upstox Market Data Feed V3 (%d instruments).", len(sub_keys))
                     # Warm verified option-chain snapshots once so Overview Option cards populate immediately.
                     def _warm_option_chains() -> None:
                         for sym_w in ("NIFTY", "BANKNIFTY", "SENSEX"):
@@ -1201,7 +1240,30 @@ async def start_upstox_ws_background_task() -> None:
                             except Exception as exc_w:
                                 logger.warning("Option chain warmup skipped for %s: %s", sym_w, exc_w)
                     asyncio.create_task(asyncio.to_thread(_warm_option_chains))
-                    async for message in ws:
+                    while True:
+                        # Drain dynamic open-option sub/unsub requests immediately over the live socket.
+                        if feed_manager._pending_sub_keys:
+                            add_keys = sorted(feed_manager._pending_sub_keys)
+                            feed_manager._pending_sub_keys.clear()
+                            await ws.send(json.dumps({
+                                "guid": str(uuid.uuid4()),
+                                "method": "sub",
+                                "data": {"mode": get_settings().upstox_ws_mode or "full", "instrumentKeys": add_keys},
+                            }).encode("utf-8"))
+                            logger.info("Subscribed live open option contract(s) on Upstox V3 WS: %s", add_keys)
+                        if feed_manager._pending_unsub_keys:
+                            rem_keys = sorted(feed_manager._pending_unsub_keys)
+                            feed_manager._pending_unsub_keys.clear()
+                            await ws.send(json.dumps({
+                                "guid": str(uuid.uuid4()),
+                                "method": "unsub",
+                                "data": {"instrumentKeys": rem_keys},
+                            }).encode("utf-8"))
+                            logger.info("Unsubscribed closed option contract(s) from Upstox V3 WS: %s", rem_keys)
+                        try:
+                            message = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            continue
                         if isinstance(message, (bytes, bytearray)):
                             decoded = decode_upstox_v3_feed_response(bytes(message))
                             feed_manager.ingest_feed_response(decoded)

@@ -58,6 +58,8 @@ export interface LiveOpenTrade {
   status: string;
   data_source: string;
   exchange_timestamp: string | null;
+  instrument_key?: string | null;
+  feed_mode?: string;
 }
 
 export interface LiveClosedTrade {
@@ -126,6 +128,15 @@ export interface LivePaperSnapshot {
     realized_pnl: number;
     todays_pnl: number;
     today_realized_pnl: number;
+    today_closed_trades?: number;
+    today_open_trades?: number;
+    today_winning_trades?: number;
+    today_losing_trades?: number;
+    today_gross_profit?: number;
+    today_gross_loss?: number;
+    today_charges?: number;
+    today_win_rate_pct?: number | null;
+    open_trade_feed_mode?: string;
     unrealized_gross_pnl: number;
     estimated_open_charges: number;
     unrealized_pnl: number;
@@ -147,6 +158,16 @@ export interface LivePaperSnapshot {
   open_trades: LiveOpenTrade[];
   recently_closed: LiveClosedTrade[];
   all_trades: LiveClosedTrade[];
+  eod_summary?: {
+    date_ist: string;
+    finalized_trades_today: number;
+    today_realized_net_pnl: number;
+    today_charges: number;
+    daily_capital_balance: number;
+    today_win_rate_pct: number | null;
+    max_drawdown_pct: number | null;
+    note: string;
+  };
   updated_at_utc: string;
 }
 

@@ -57,6 +57,22 @@ export function OverviewScreen({
     return <Panel title="Overview Dashboard">Loading platform telemetry...</Panel>;
   }
   const c = overview.cards;
+  // Sync top KPI cards directly with live WebSocket-pushed `livePaper.summary` so ZERO lag/drift ever occurs!
+  const lps = livePaper && livePaper.mode === selectedMode ? livePaper.summary : null;
+  const dispCapital = lps ? lps.current_capital : c.current_capital;
+  const dispStart = lps ? lps.starting_capital : c.starting_capital;
+  const dispTodayPnl = lps ? lps.todays_pnl : c.todays_pnl;
+  const dispTotalPnl = lps ? lps.total_net_pnl : c.total_pnl;
+  const dispAvailable = lps ? lps.available_capital : c.available_balance;
+  const dispDeployed = lps ? lps.invested_capital : c.deployed_capital;
+  const dispActive = lps ? lps.open_positions : c.active_positions;
+  const dispTotalTrades = lps ? lps.total_trades : c.total_trades;
+  const dispWins = lps ? lps.winning_trades : (c.winning_trades ?? 0);
+  const dispLosses = lps ? lps.losing_trades : (c.losing_trades ?? 0);
+  const dispWr = lps ? lps.win_rate_pct : c.win_rate_pct;
+  const dispDd = lps ? lps.max_drawdown_pct : c.max_drawdown_pct;
+  const dispNetPf = lps ? lps.net_profit_factor : c.profit_factor;
+  const dispGrossPf = lps ? lps.gross_profit_factor : c.gross_profit_factor;
   const opt = statusCards?.option_snapshot;
   const wsH = statusCards?.websocket_health;
   const idxStatus = statusCards?.overall_status ?? c.data_freshness.label;
@@ -140,17 +156,17 @@ export function OverviewScreen({
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        <KpiCard label="Current Capital" value={formatINR(c.current_capital)} sub={`${selectedMode} • Start: ${formatINR(c.starting_capital)}`} tone="info" />
-        <KpiCard label="Today's P&L" value={formatINR(c.todays_pnl)} sub="Realized + est. unrealized" tone={c.todays_pnl >= 0 ? "good" : "bad"} />
-        <KpiCard label="Total P&L" value={formatINR(c.total_pnl)} sub={`${c.total_trades} closed • ${c.active_positions} open`} tone={c.total_pnl >= 0 ? "good" : "bad"} />
-        <KpiCard label="Available Balance" value={formatINR(c.available_balance)} sub={`Deployed: ${formatINR(c.deployed_capital)}`} />
-        <KpiCard label="Active Positions" value={String(c.active_positions)} sub={`Max allowed: ${overview.risk_config.max_simultaneous_positions}`} />
-        <KpiCard label="Win Rate" value={c.win_rate_pct !== null ? `${c.win_rate_pct}%` : "N/A"} sub={`${c.winning_trades ?? 0}W / ${c.losing_trades ?? 0}L`} />
-        <KpiCard label="Maximum Drawdown" value={c.max_drawdown_pct !== null ? `${c.max_drawdown_pct}%` : "N/A"} sub={`Mode: ${selectedMode}`} />
+        <KpiCard label="Current Capital" value={formatINR(dispCapital)} sub={`${selectedMode} • Start: ${formatINR(dispStart)}`} tone="info" />
+        <KpiCard label="Today's P&L" value={formatINR(dispTodayPnl)} sub="Realized + est. unrealized" tone={dispTodayPnl >= 0 ? "good" : "bad"} />
+        <KpiCard label="Total P&L" value={formatINR(dispTotalPnl)} sub={`${dispTotalTrades} closed • ${dispActive} open`} tone={dispTotalPnl >= 0 ? "good" : "bad"} />
+        <KpiCard label="Available Balance" value={formatINR(dispAvailable)} sub={`Deployed: ${formatINR(dispDeployed)}`} />
+        <KpiCard label="Active Positions" value={String(dispActive)} sub={`Max allowed: ${overview.risk_config.max_simultaneous_positions}`} />
+        <KpiCard label="Win Rate" value={dispWr !== null ? `${dispWr}%` : "N/A"} sub={`${dispWins}W / ${dispLosses}L`} />
+        <KpiCard label="Maximum Drawdown" value={dispDd !== null ? `${dispDd}%` : "N/A"} sub={`Mode: ${selectedMode}`} />
         <KpiCard
           label="Profit Factor (Net)"
-          value={c.profit_factor !== null ? String(c.profit_factor) : "N/A"}
-          sub={`Gross PF: ${c.gross_profit_factor !== null && c.gross_profit_factor !== undefined ? c.gross_profit_factor : "N/A"}`}
+          value={dispNetPf !== null ? String(dispNetPf) : "N/A"}
+          sub={`Gross PF: ${dispGrossPf !== null && dispGrossPf !== undefined ? dispGrossPf : "N/A"}`}
         />
         <KpiCard label="Market Status" value={c.market_status.status} sub={c.market_status.session_hours} tone={c.market_status.is_open ? "good" : "warn"} />
         <KpiCard label="Broker Connection" value={c.broker_connection_status.split(" ")[0]} sub={c.broker_connection_status} tone={wsH?.connected ? "good" : "warn"} />

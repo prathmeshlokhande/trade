@@ -187,9 +187,13 @@ export const api = {
     }),
 };
 
-export function createStreamWebSocket(onMessage: (data: unknown) => void, onStatus: (connected: boolean) => void) {
+export function createStreamWebSocket(
+  onMessage: (data: unknown) => void,
+  onStatus: (connected: boolean) => void,
+  mode: import("../types/api").TradingMode = "PAPER_RESEARCH",
+) {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${protocol}//${window.location.host}/ws/stream`;
+  const url = `${protocol}//${window.location.host}/ws/stream?mode=${encodeURIComponent(mode)}`;
   let closed = false;
   let ws: WebSocket | null = null;
   let timer: number | undefined;
@@ -209,7 +213,7 @@ export function createStreamWebSocket(onMessage: (data: unknown) => void, onStat
     ws.onclose = () => {
       onStatus(false);
       if (!closed) {
-        timer = window.setTimeout(connect, 4000);
+        timer = window.setTimeout(connect, 2500);
       }
     };
   };
