@@ -8,8 +8,9 @@ from backend.app.core.config import get_settings
 from backend.app.core.security import mask_secret
 from backend.app.db.models import BrokerConfig, Notification
 from backend.app.db.session import get_db
+from backend.app.engines.telegram_notifier import send_telegram_message
 from backend.app.schemas.api import BrokerToggleRequest
-from backend.app.services.audit_service import write_audit
+from backend.app.services.audit_service import write_audit, write_notification
 
 router = APIRouter(prefix="/api/v1/integrations", tags=["integrations"])
 
@@ -87,3 +88,24 @@ def list_notifications(db: Session = Depends(get_db)):
             for r in rows
         ],
     }
+
+
+@router.post("/notifications/test")
+def send_test_notification(db: Session = Depends(get_db)):
+    """Record a test dashboard alert and send a Telegram test message if configured."""
+    text = (
+        "[TEST ALERT] AI ALGO TRADING PRO\n"
+        "Trade BUY/SELL alerts are wired cleanly.\n"
+        "Mode: PAPER_RESEARCH (LIVE_TRADING_ENABLED=false)"
+    )
+    tg = send_telegram_message(text)
+    write_notification(
+        db,
+        event_type="ALERT_TEST",
+        title="Test Trade Alert",
+        message="Dashboard alert verified." + (" Telegram delivered!" if tg.get("sent") else " Telegram not configured yet (set TELEGRAM_ENABLED, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)."),
+        severity="INFO",
+        channel="DASHBOARD+TELEGRAM" if tg.get("sent") else "DASHBOARD",
+    )
+    db.commit()
+    return {"dashboard_recorded": True, "telegram": tg}

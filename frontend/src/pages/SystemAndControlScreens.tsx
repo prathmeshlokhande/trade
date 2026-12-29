@@ -422,24 +422,89 @@ export function BrokersScreen() {
 export function NotificationsScreen() {
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [tg, setTg] = useState<{ status: string; bot_token_masked: string; enabled: boolean } | null>(null);
-  useEffect(() => {
+  const [msg, setMsg] = useState("");
+  const [browserPerm, setBrowserPerm] = useState<string>(
+    typeof window !== "undefined" && "Notification" in window ? Notification.permission : "unsupported",
+  );
+
+  const load = () => {
     api.getNotifications().then((r) => { setItems(r.items); setTg(r.telegram); }).catch(() => {});
-  }, []);
+  };
+  useEffect(load, []);
+
+  const enableBrowserAlerts = async () => {
+    if (!("Notification" in window)) return;
+    const perm = await Notification.requestPermission();
+    setBrowserPerm(perm);
+    if (perm === "granted") {
+      new Notification("AI ALGO TRADING PRO", { body: "Browser BUY/SELL trade alerts enabled!" });
+    }
+  };
+
+  const sendTest = async () => {
+    setMsg("");
+    try {
+      const res = await api.sendTestNotification();
+      setMsg(
+        res.telegram.sent
+          ? "Test alert sent to BOTH Dashboard and Telegram!"
+          : `Dashboard alert recorded. Telegram status: ${res.telegram.status ?? "NOT_CONFIGURED"}.`,
+      );
+      load();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "Failed to send test alert.");
+    }
+  };
+
   return (
     <div className="space-y-4">
-      <Panel title="Telegram Bot Integration" subtitle="Bot token is loaded from environment variables and never exposed unmasked">
-        <div className="flex flex-wrap gap-3 text-xs">
+      <Panel
+        title="BUY / SELL Trade Alerts (Dashboard + Browser + Telegram)"
+        subtitle="Automatic alerts fire on every PAPER_RESEARCH trade entry (BUY) and exit (SELL) with price, SL, charges & net P&L"
+        right={
+          <div className="flex flex-wrap gap-2">
+            {browserPerm !== "unsupported" && (
+              <button
+                onClick={enableBrowserAlerts}
+                className="rounded-md border border-terminal-border bg-terminal-surface px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-800"
+              >
+                {browserPerm === "granted" ? "Browser Alerts: ON" : "Enable Browser Alerts"}
+              </button>
+            )}
+            <button
+              onClick={sendTest}
+              className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+            >
+              Send Test Alert
+            </button>
+          </div>
+        }
+      >
+        {msg && <div className="mb-3 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{msg}</div>}
+        <div className="flex flex-wrap items-center gap-3 text-xs">
           <Badge variant={tg?.enabled ? "good" : "warn"}>Telegram: {tg?.status ?? "NOT_CONFIGURED"}</Badge>
-          <span className="text-terminal-muted">Bot Token: <span className="font-mono text-slate-200">{tg?.bot_token_masked || "Not configured in .env"}</span></span>
+          <Badge variant={browserPerm === "granted" ? "good" : "neutral"}>Browser: {browserPerm.toUpperCase()}</Badge>
+          <span className="text-terminal-muted">Bot Token: <span className="font-mono text-slate-200">{tg?.bot_token_masked || "Not configured in env"}</span></span>
         </div>
+        {!tg?.enabled && (
+          <div className="mt-3 rounded-lg border border-terminal-border bg-terminal-surface p-3 text-[11px] text-slate-300">
+            For <b>phone alerts even when your browser is closed</b>, set these 3 Environment Variables in Render:
+            <span className="ml-1 font-mono text-sky-300">TELEGRAM_ENABLED=true</span>,{" "}
+            <span className="font-mono text-sky-300">TELEGRAM_BOT_TOKEN</span>,{" "}
+            <span className="font-mono text-sky-300">TELEGRAM_CHAT_ID</span>.
+          </div>
+        )}
       </Panel>
       <Panel title="Notification History">
         <div className="space-y-2 text-xs">
           {items.map((n) => (
             <div key={n.id} className="rounded-lg border border-terminal-border bg-terminal-surface p-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-slate-100">{n.title}</span>
-                <Badge variant={n.severity === "CRITICAL" ? "bad" : "neutral"}>{n.severity}</Badge>
+                <div className="flex items-center gap-1.5">
+                  <Badge>{n.channel}</Badge>
+                  <Badge variant={n.severity === "CRITICAL" ? "bad" : n.severity === "WARN" ? "warn" : "neutral"}>{n.severity}</Badge>
+                </div>
               </div>
               <p className="mt-1 text-slate-300">{n.message}</p>
             </div>

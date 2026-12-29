@@ -167,6 +167,10 @@ export const api = {
       };
       items: import("../types/api").NotificationItem[];
     }>("/api/v1/integrations/notifications"),
+  sendTestNotification: () =>
+    request<{ dashboard_recorded: boolean; telegram: { sent: boolean; status?: string; error?: string } }>("/api/v1/integrations/notifications/test", {
+      method: "POST",
+    }),
   getLogs: (level = "ALL") =>
     request<{ items: import("../types/api").SystemLogItem[] }>(`/api/v1/system/logs?level=${encodeURIComponent(level)}`),
   getAuditLogs: () => request<{ items: import("../types/api").AuditLogItem[] }>("/api/v1/system/audit-logs"),

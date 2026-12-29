@@ -25,7 +25,8 @@ from backend.app.engines.charges import calculate_option_round_trip_charges
 from backend.app.engines.dynamic_exits import EXIT_METHODS, evaluate_dynamic_exit
 from backend.app.engines.market_calendar import validate_expiry_date
 from backend.app.engines.oms import create_idempotent_order, transition_order
-from backend.app.services.audit_service import write_audit, write_system_log
+from backend.app.engines.telegram_notifier import format_trade_alert, send_telegram_message
+from backend.app.services.audit_service import write_audit, write_notification, write_system_log
 from backend.app.services.risk_service import get_setting
 
 MODE_NAME = "PAPER_RESEARCH"
@@ -330,7 +331,33 @@ def submit_research_entry(
         "paper_research",
         f"ENTERED {trading_symbol} via {strategy_code} [{method}] qty={qty} @ {entry_price:.2f}, SL={technical_stop_loss:.2f} [{data_source_label}]",
     )
+    buy_alert_text = format_trade_alert(
+        event_type="PAPER_BUY",
+        symbol=trading_symbol,
+        strike=strike,
+        expiry=expiry_date,
+        quantity=qty,
+        entry_price=entry_price,
+        stop_loss=technical_stop_loss,
+        target=0.0,
+        deployed_capital=deployed_capital,
+        estimated_charges=0.0,
+        net_rr=0.0,
+        data_status=data_source_label,
+    )
+    write_notification(
+        db,
+        event_type="PAPER_TRADE_BUY",
+        title=f"BUY {trading_symbol} ({strategy_code})",
+        message=f"Qty: {qty} @ ₹{entry_price:.2f} | SL: ₹{technical_stop_loss:.2f} | Capital: ₹{deployed_capital:.2f} | Exit: {method} | Source: {data_source_label}",
+        severity="INFO",
+        channel="DASHBOARD+TELEGRAM",
+    )
     db.commit()
+    try:
+        send_telegram_message(buy_alert_text)
+    except Exception:
+        pass
     if instrument_key:
         _open_position_instrument_keys[pos.id] = instrument_key
         feed_manager.subscribe_option_contract(
@@ -455,7 +482,34 @@ def tick_research_position(
             "paper_research",
             f"EXITED {pos.trading_symbol} ({res['exit_reason']}): gross {gross:+.2f}, cost {chg['total_all_in_cost']:.2f}, net {net:+.2f} [{data_source_label}]",
         )
+        sell_alert_text = format_trade_alert(
+            event_type="PAPER_SELL",
+            symbol=pos.trading_symbol,
+            strike=float(pos.strike),
+            expiry=pos.expiry_date,
+            quantity=int(pos.quantity),
+            entry_price=float(pos.avg_entry_price),
+            stop_loss=float(pos.trailing_stop or pos.stop_loss),
+            target=exit_price,
+            deployed_capital=float(pos.deployed_capital),
+            estimated_charges=float(chg["total_all_in_cost"]),
+            net_rr=0.0,
+            data_status=eff_ver,
+            net_pnl=net,
+        ) + f"\nExit: {exit_price:.2f} ({res['exit_reason']}) | Gross: INR {gross:+.2f} | Balance: INR {new_bal:.2f}"
+        write_notification(
+            db,
+            event_type="PAPER_TRADE_SELL",
+            title=f"SELL {pos.trading_symbol} ({res['exit_reason']})",
+            message=f"Exit: ₹{exit_price:.2f} | Gross: ₹{gross:+.2f} | Chg: ₹{chg['total_all_in_cost']:.2f} | Net: ₹{net:+.2f} | Balance: ₹{new_bal:.2f}",
+            severity="INFO" if net >= 0 else "WARN",
+            channel="DASHBOARD+TELEGRAM",
+        )
         db.commit()
+        try:
+            send_telegram_message(sell_alert_text)
+        except Exception:
+            pass
         old_ikey = _open_position_instrument_keys.pop(pos.id, None)
         _last_ws_mtm_write_ts.pop(pos.id, None)
         if old_ikey:
