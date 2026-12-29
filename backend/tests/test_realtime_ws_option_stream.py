@@ -21,6 +21,9 @@ import backend.app.db.session as db_session_mod
 
 
 def test_realtime_ws_option_subscription_mtm_push_and_close_lifecycle(client: TestClient, db_session, monkeypatch):
+    import backend.app.engines.market_calendar as mc_mod
+
+    monkeypatch.setattr(mc_mod, "is_market_open_ist", lambda _dt=None: True)
     # Ensure update_open_position_from_ws_tick uses the same test SQLite session factory.
     orig_session_local = db_session_mod.SessionLocal
     monkeypatch.setattr(
@@ -65,24 +68,25 @@ def test_realtime_ws_option_subscription_mtm_push_and_close_lifecycle(client: Te
         assert opt_key in feed_manager.active_option_subscriptions
         assert opt_key in feed_manager._pending_sub_keys
 
-        # 2. Wire callback and ingest a real-format Upstox V3 option tick (+28.50 pts!).
+        # 2. Wire callback and ingest a fresh real-format Upstox V3 option tick (+28.50 pts!).
+        tick_now = datetime.now(timezone.utc)
         feed_manager.on_option_tick = update_open_position_from_ws_tick
         accepted = feed_manager.ingest_feed_response(
             {
-                "currentTs": int((now + timedelta(seconds=3)).timestamp() * 1000),
+                "currentTs": int(tick_now.timestamp() * 1000),
                 "feeds": {
                     opt_key: {
                         "fullFeed": {
                             "marketFF": {
-                                "ltpc": {"ltp": 128.50, "ltt": int((now + timedelta(seconds=3)).timestamp() * 1000)},
-                                "exchangeTimestamp": int((now + timedelta(seconds=3)).timestamp() * 1000),
+                                "ltpc": {"ltp": 128.50, "ltt": int(tick_now.timestamp() * 1000)},
+                                "exchangeTimestamp": int(tick_now.timestamp() * 1000),
                             }
                         }
                     }
                 },
             },
             provider_name="UPSTOX_V3_WS",
-            now_utc=now + timedelta(seconds=3),
+            now_utc=tick_now,
         )
         assert accepted == 1
 

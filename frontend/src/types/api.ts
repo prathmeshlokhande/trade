@@ -60,6 +60,10 @@ export interface LiveOpenTrade {
   exchange_timestamp: string | null;
   instrument_key?: string | null;
   feed_mode?: string;
+  option_feed_status?: string;
+  option_tick_timestamp?: string | null;
+  option_tick_received_timestamp?: string | null;
+  option_tick_age_seconds?: number | null;
 }
 
 export interface LiveClosedTrade {
@@ -108,6 +112,25 @@ export interface LivePaperSnapshot {
     ws_connected: boolean;
     is_live_data: boolean;
     token_configured: boolean;
+  };
+  feed_status?: {
+    index_feed: {
+      status: string;
+      provider: string;
+      ws_connected: boolean;
+      ws_state: string;
+      last_exchange_timestamp: string | null;
+      data_age_seconds: number | null;
+    };
+    option_feed: {
+      status: string;
+      provider: string;
+      active_subscriptions: number;
+      last_option_tick_timestamp: string | null;
+      last_received_timestamp: string | null;
+      data_age_seconds: number | null;
+      is_stale_or_unavailable: boolean;
+    };
   };
   summary: {
     starting_capital: number;

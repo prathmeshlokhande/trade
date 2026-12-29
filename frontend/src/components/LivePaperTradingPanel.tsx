@@ -42,6 +42,8 @@ export function LivePaperTradingPanel({
 
   const s = snapshot.summary;
   const di = snapshot.data_integrity;
+  const idxFeed = snapshot.feed_status?.index_feed;
+  const optFeed = snapshot.feed_status?.option_feed;
   const isResearch = snapshot.mode === "PAPER_RESEARCH";
   const openTrades: LiveOpenTrade[] = snapshot.open_trades ?? [];
   const recentlyClosed: LiveClosedTrade[] = snapshot.recently_closed ?? [];
@@ -77,12 +79,25 @@ export function LivePaperTradingPanel({
                 ))}
               </div>
             )}
-            <DataStatusBadge status={di.status} />
-            {openTrades.length > 0 && (
-              <Badge variant={feedModeLabel === "UPSTOX_V3_WS_LIVE" ? "good" : "warn"}>
-                {feedModeLabel === "UPSTOX_V3_WS_LIVE" ? "● LIVE TICK STREAM" : feedModeLabel}
-              </Badge>
-            )}
+            <Badge variant={idxFeed?.status === "VERIFIED LIVE" ? "good" : idxFeed?.status === "DELAYED" ? "paper" : "bad"}>
+              INDEX: {idxFeed?.status ?? di.status}
+            </Badge>
+            <Badge
+              variant={
+                optFeed?.status === "VERIFIED LIVE"
+                  ? "good"
+                  : optFeed?.status === "IDLE"
+                    ? "neutral"
+                    : optFeed?.status === "DELAYED"
+                      ? "paper"
+                      : "bad"
+              }
+            >
+              OPTION: {optFeed?.status ?? (openTrades.length > 0 ? feedModeLabel : "IDLE")}
+              {optFeed?.data_age_seconds !== null && optFeed?.data_age_seconds !== undefined
+                ? ` (${optFeed.data_age_seconds.toFixed(1)}s)`
+                : ""}
+            </Badge>
             <Badge variant={s.reconciliation_ok ? "good" : "warn"}>
               {s.reconciliation_ok ? "LEDGER RECONCILED" : `DIFF ${formatINR(s.reconciliation_diff)}`}
             </Badge>
@@ -166,7 +181,15 @@ export function LivePaperTradingPanel({
                       <td className={`px-2.5 py-2 tabular-nums font-medium ${pnlClass(t.unrealized_gross_pnl)}`}>{formatINR(t.unrealized_gross_pnl)}</td>
                       <td className={`px-2.5 py-2 tabular-nums font-semibold ${pnlClass(t.estimated_net_pnl)}`}>{formatINR(t.estimated_net_pnl)}</td>
                       <td className="px-2.5 py-2"><Badge variant="paper">{t.status}</Badge></td>
-                      <td className="px-2.5 py-2 whitespace-nowrap"><DataStatusBadge status={t.feed_mode === "UPSTOX_V3_WS_LIVE" ? "VERIFIED LIVE" : t.data_source} /></td>
+                      <td className="px-2.5 py-2 whitespace-nowrap">
+                        <DataStatusBadge status={t.option_feed_status ?? (t.feed_mode === "UPSTOX_V3_WS_LIVE" ? "VERIFIED LIVE" : t.data_source)} />
+                        {t.option_tick_timestamp && (
+                          <div className="mt-0.5 text-[9px] text-slate-400">
+                            {fmtTsIST(t.option_tick_timestamp)}
+                            {t.option_tick_age_seconds !== null && t.option_tick_age_seconds !== undefined ? ` (${t.option_tick_age_seconds.toFixed(1)}s)` : ""}
+                          </div>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

@@ -645,24 +645,96 @@ def build_live_paper_snapshot(db: Session, mode: str = MODE_NAME) -> dict:
     wl_exch_map = {i["symbol"]: i.get("exchange_timestamp") for i in wl.get("items", [])}
     fallback_src = wl.get("data_provider") or wl.get("status") or "DATA UNAVAILABLE"
 
+    from backend.app.core.config import get_settings
+    from backend.app.engines.market_calendar import is_market_open_ist
+    from backend.app.engines.upstox_market_data import _to_utc_dt, feed_manager
+
+    now_utc = datetime.now(timezone.utc)
+    mkt_open_now = is_market_open_ist(now_utc)
+    max_live_age = int(get_settings().max_data_staleness_seconds)
     open_trades = []
+    latest_opt_tick_ts: str | None = None
+    latest_opt_recv_ts: str | None = None
+    opt_ages: list[float] = []
     for offset, p in enumerate(reversed(open_positions), start=1):
         inst = inst_map.get(p.instrument_id)
         sym = inst.symbol if inst else ""
         opt_ikey = _open_position_instrument_keys.get(p.id)
         opt_tick = feed_manager.get_live_option_tick(opt_ikey) if opt_ikey else None
-        exch_ts = (opt_tick or {}).get("exchange_timestamp") or wl_exch_map.get(sym)
+        opt_exch_dt = _to_utc_dt((opt_tick or {}).get("exchange_timestamp")) if opt_tick else None
+        opt_recv_dt = _to_utc_dt((opt_tick or {}).get("server_received_timestamp")) if opt_tick else None
+        opt_age_s: float | None = None
+        if opt_exch_dt is not None:
+            opt_age_s = round(max(0.0, (now_utc - opt_exch_dt).total_seconds()), 2)
+            opt_ages.append(opt_age_s)
+            if latest_opt_tick_ts is None or str(opt_tick.get("exchange_timestamp")) > latest_opt_tick_ts:
+                latest_opt_tick_ts = str(opt_tick.get("exchange_timestamp"))
+            if opt_recv_dt is not None:
+                latest_opt_recv_ts = opt_recv_dt.astimezone(IST).isoformat()
+        if opt_tick and opt_age_s is not None:
+            if not mkt_open_now:
+                opt_feed_status = "DELAYED"
+                opt_feed_mode = "DELAYED"
+            elif opt_age_s <= max_live_age:
+                opt_feed_status = "VERIFIED LIVE"
+                opt_feed_mode = "UPSTOX_V3_WS_LIVE"
+            else:
+                opt_feed_status = "STALE"
+                opt_feed_mode = "STALE"
+        else:
+            opt_feed_status = "DATA UNAVAILABLE"
+            opt_feed_mode = "DATA_UNAVAILABLE"
+
+        exch_ts = (opt_tick or {}).get("exchange_timestamp") if opt_tick else None
         serialized = _serialize_open_position(
             p,
             inst_map,
             trade_number=len(trades_asc) + offset,
-            fallback_source=fallback_src,
+            fallback_source=opt_feed_status,
             exchange_ts=exch_ts,
         )
         serialized["instrument_key"] = opt_ikey
-        serialized["feed_mode"] = "UPSTOX_V3_WS_LIVE" if opt_tick else ("REST_POLL" if wl.get("token_configured") else "DATA_UNAVAILABLE")
+        serialized["feed_mode"] = opt_feed_mode
+        serialized["option_feed_status"] = opt_feed_status
+        serialized["option_tick_timestamp"] = (opt_tick or {}).get("exchange_timestamp")
+        serialized["option_tick_received_timestamp"] = opt_recv_dt.astimezone(IST).isoformat() if opt_recv_dt else None
+        serialized["option_tick_age_seconds"] = opt_age_s
         open_trades.append(serialized)
     open_trades.reverse()
+
+    # Separate Index Feed vs Option Feed status (connected index WS NEVER implies live option ticks!).
+    idx_ages = [float(i["data_age_seconds"]) for i in wl.get("items", []) if i.get("data_age_seconds") is not None]
+    idx_last_exch = max((i["exchange_timestamp"] for i in wl.get("items", []) if i.get("exchange_timestamp")), default=None)
+    if not open_positions:
+        agg_opt_status = "IDLE"
+    elif any(ot["option_feed_status"] == "VERIFIED LIVE" for ot in open_trades):
+        agg_opt_status = "VERIFIED LIVE"
+    elif any(ot["option_feed_status"] == "STALE" for ot in open_trades):
+        agg_opt_status = "STALE"
+    elif any(ot["option_feed_status"] == "DELAYED" for ot in open_trades):
+        agg_opt_status = "DELAYED"
+    else:
+        agg_opt_status = "DATA UNAVAILABLE"
+
+    feed_status = {
+        "index_feed": {
+            "status": wl["status"],
+            "provider": wl["data_provider"],
+            "ws_connected": wl["ws_connected"],
+            "ws_state": wl["ws_state"],
+            "last_exchange_timestamp": idx_last_exch,
+            "data_age_seconds": max(idx_ages) if idx_ages else None,
+        },
+        "option_feed": {
+            "status": agg_opt_status,
+            "provider": "UPSTOX_V3_WS" if latest_opt_tick_ts else "NONE",
+            "active_subscriptions": len(feed_manager.active_option_subscriptions),
+            "last_option_tick_timestamp": latest_opt_tick_ts,
+            "last_received_timestamp": latest_opt_recv_ts,
+            "data_age_seconds": max(opt_ages) if opt_ages else None,
+            "is_stale_or_unavailable": agg_opt_status in ("STALE", "DATA UNAVAILABLE"),
+        },
+    }
 
     all_trades = [_serialize_closed_trade(t, inst_map, trade_num_map[t.id]) for t in trades_desc[:500]]
     recently_closed = all_trades[:10]
@@ -755,6 +827,7 @@ def build_live_paper_snapshot(db: Session, mode: str = MODE_NAME) -> dict:
             "is_live_data": wl["is_live_data"],
             "token_configured": wl["token_configured"],
         },
+        "feed_status": feed_status,
         "summary": {
             "starting_capital": starting_capital,
             "initial_capital": starting_capital,

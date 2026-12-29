@@ -267,3 +267,110 @@ def restore_ledger_backup(db: Session, backup_path: Path | str) -> dict[str, Any
 
     db.commit()
     return {"file": path.name, "restored": restored}
+
+
+def convert_render_snapshot_to_backup(snapshot_path: Path | str, out_path: Path | str | None = None) -> dict[str, Any]:
+    """Convert an exported API snapshot (`live_paper`, `ledger`, `orders`, `positions`) into canonical backup JSON."""
+    src = Path(snapshot_path)
+    raw = json.loads(src.read_text(encoding="utf-8"))
+    if "trades" in raw and "capital_ledger" in raw:
+        # Already canonical backup format.
+        return raw
+
+    lp = raw.get("live_paper") or {}
+    ledger_items = (raw.get("ledger") or {}).get("items") or []
+    order_items = (raw.get("orders") or {}).get("items") or []
+    pos_items = (raw.get("positions") or {}).get("items") or []
+    trade_items = lp.get("all_trades") or []
+
+    def _infer_symbol(trading_symbol: str) -> str:
+        return (trading_symbol or "NIFTY").split(" ")[0].upper()
+
+    canonical = {
+        "schema_version": "1.0",
+        "source": f"API_SNAPSHOT:{src.name}",
+        "created_at_utc": lp.get("updated_at_utc") or datetime.now(timezone.utc).isoformat(),
+        "capital_ledger": [
+            {
+                "reference_id": r.get("reference_id"),
+                "entry_type": r["entry_type"],
+                "amount": float(r["amount"]),
+                "balance_after": float(r["balance_after"]),
+                "mode": r["mode"],
+                "description": r["description"],
+                "verification_status": r.get("verification_status", "UPSTOX_V2_REST"),
+                "created_at": r["created_at"],
+            }
+            for r in sorted(ledger_items, key=lambda x: int(x.get("id", 0)))
+        ],
+        "orders": [
+            {
+                "idempotency_key": o["idempotency_key"],
+                "symbol": _infer_symbol(o.get("trading_symbol", "")),
+                "mode": o["mode"],
+                "trading_symbol": o["trading_symbol"],
+                "side": o["side"],
+                "order_type": o.get("order_type", "LIMIT"),
+                "quantity": int(o["quantity"]),
+                "lot_size": int(o.get("lot_size") or o["quantity"]),
+                "price": float(o["price"]),
+                "stop_loss": float(o["stop_loss"]) if o.get("stop_loss") is not None else None,
+                "target_price": float(o["target_price"]) if o.get("target_price") is not None else None,
+                "status": o["status"],
+                "broker_order_id": o.get("broker_order_id"),
+                "data_source": o.get("data_source", "UPSTOX_V2_REST"),
+                "created_at": o["created_at"],
+            }
+            for o in sorted(order_items, key=lambda x: int(x.get("id", 0)))
+        ],
+        "positions": [
+            {
+                "symbol": _infer_symbol(p.get("trading_symbol", "")),
+                "mode": p["mode"],
+                "trading_symbol": p["trading_symbol"],
+                "option_type": p["option_type"],
+                "strike": float(p["strike"]),
+                "expiry_date": p["expiry_date"],
+                "quantity": int(p["quantity"]),
+                "lot_size": int(p.get("lot_size") or p["quantity"]),
+                "strategy_code": p.get("strategy_code") or "EMA50_ENGULFING",
+                "verification_status": p.get("verification_status") or "UPSTOX_V2_REST",
+                "avg_entry_price": float(p["avg_entry_price"]),
+                "current_price": float(p["current_price"]),
+                "stop_loss": float(p["stop_loss"]),
+                "trailing_stop": float(p["trailing_stop"]) if p.get("trailing_stop") is not None else None,
+                "target_price": float(p["target_price"]) if p.get("target_price") is not None else 0.0,
+                "deployed_capital": float(p["deployed_capital"]),
+                "unrealized_pnl": float(p.get("unrealized_pnl", 0.0)),
+                "status": p["status"],
+                "opened_at": p["opened_at"],
+                "closed_at": p.get("closed_at"),
+            }
+            for p in sorted(pos_items, key=lambda x: int(x.get("id", 0)))
+        ],
+        "trades": [
+            {
+                "symbol": t.get("symbol") or _infer_symbol(t.get("trading_symbol", "")),
+                "mode": t["mode"],
+                "strategy_code": t["strategy_code"],
+                "trading_symbol": t["trading_symbol"],
+                "option_type": t["option_type"],
+                "strike": float(t["strike"]),
+                "expiry_date": t["expiry_date"],
+                "quantity": int(t["quantity"]),
+                "entry_price": float(t["entry_price"]),
+                "exit_price": float(t["exit_price"]),
+                "gross_pnl": float(t["gross_pnl"]),
+                "total_charges": float(t["total_charges"]),
+                "net_pnl": float(t["net_pnl"]),
+                "exit_reason": t["exit_reason"],
+                "verification_status": t.get("verification_status", "UPSTOX_V2_REST"),
+                "entry_ts": t["entry_ts"],
+                "exit_ts": t["exit_ts"],
+            }
+            for t in sorted(trade_items, key=lambda x: int(x.get("id", 0)))
+        ],
+    }
+    if out_path is not None:
+        Path(out_path).write_text(json.dumps(canonical, indent=2), encoding="utf-8")
+    return canonical
