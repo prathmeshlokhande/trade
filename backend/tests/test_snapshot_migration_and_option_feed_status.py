@@ -45,7 +45,7 @@ def test_migrate_verified_7_trade_snapshot_and_idempotency(tmp_path: Path):
 
     # Second migration must be 100% idempotent (0 duplicates added!)
     rep2 = migrate(target_url=target_url, source_snapshot=str(SNAPSHOT_PATH))
-    assert rep2["restored"] == {"capital_ledger": 0, "orders": 0, "positions": 0, "trades": 0}
+    assert all(v == 0 for v in rep2["restored"].values())
     assert rep2["after"]["PAPER_RESEARCH"]["trades"] == 7
     assert rep2["after"]["PAPER_RESEARCH"]["closing_balance"] == 25719.88
 

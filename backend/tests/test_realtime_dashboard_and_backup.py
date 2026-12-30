@@ -218,8 +218,50 @@ def test_backup_and_idempotent_restore_round_trip(tmp_path: Path):
     # Restoring twice must be idempotent (zero duplicate rows!)
     r2 = restore_ledger_backup(dst_db, info["path"])
     assert r2["restored"]["trades"] == 0
+    assert all(v == 0 for v in r2["restored"].values())
     assert dst_db.query(Trade).count() == 3
     dst_db.close()
+    dst_eng.dispose()
+
+
+def test_v2_backup_preserves_operational_tables_idempotently(tmp_path: Path):
+    from backend.app.db.models import AuditLog, Notification, RiskEvent, Signal, SystemLog
+
+    src_eng = create_engine(f"sqlite:///{tmp_path / 'op_src.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=src_eng)
+    run_migrations(src_eng)
+    SrcS = sessionmaker(bind=src_eng)
+    sdb = SrcS()
+    seed_database(sdb)
+    inst = sdb.query(Instrument).filter(Instrument.symbol == "NIFTY").first()
+    now = datetime(2026, 12, 30, 8, 30, tzinfo=timezone.utc)
+    sdb.add(Signal(instrument_id=inst.id, action="BUY PUT", option_symbol="NIFTY 25050 PE", strike=25050.0, option_type="PE", expiry_date="2026-12-31", rejection_reason="TEST", data_source="REST_FALLBACK", verification_status="REST_FALLBACK", created_at=now))
+    sdb.add(RiskEvent(event_type="DEMO_ENTRY_REJECTED", severity="WARN", message="Test rejection", created_at=now))
+    sdb.add(Notification(channel="DASHBOARD", event_type="PAPER_TRADE_REJECTED", title="REJ NIFTY", message="msg", created_at=now))
+    sdb.add(AuditLog(actor="system", action="TEST_OP", resource="db", status="OK", created_at=now))
+    sdb.add(SystemLog(level="WARN", module="paper_research", message="REJECTED test", created_at=now))
+    sdb.commit()
+    info = create_ledger_backup(sdb, backup_dir=tmp_path / "bk")
+    assert info["counts"]["signals"] == 1
+    assert info["counts"]["risk_events"] == 1
+    assert info["counts"]["notifications"] >= 1
+    assert info["counts"]["audit_logs"] >= 1
+    assert info["counts"]["system_logs"] >= 1
+    sdb.close()
+    src_eng.dispose()
+
+    dst_eng = create_engine(f"sqlite:///{tmp_path / 'op_dst.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=dst_eng)
+    run_migrations(dst_eng)
+    DstS = sessionmaker(bind=dst_eng)
+    ddb = DstS()
+    seed_database(ddb)
+    r1 = restore_ledger_backup(ddb, info["path"])
+    assert r1["restored"]["signals"] == 1
+    assert r1["restored"]["risk_events"] == 1
+    r2 = restore_ledger_backup(ddb, info["path"])
+    assert all(v == 0 for v in r2["restored"].values())
+    ddb.close()
     dst_eng.dispose()
 
 

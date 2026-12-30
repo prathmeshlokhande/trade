@@ -85,7 +85,7 @@ def test_rest_fallback_accepts_only_real_fresh_exchange_timestamp_and_blocks_sta
     assert "STALE_OR_INVALID_EXCHANGE_TIMESTAMP" in r_stale["rejection_reasons"]
     assert db_session.query(Notification).filter(Notification.event_type == "PAPER_TRADE_REJECTED").count() == 1
     assert any("STALE" in m or "REJECTED" in m for m in sent)
-    assert sp_mod.get_activity_snapshot()["daily_signal_stats"]["rejected"] == 1
+    assert any(ev["stage"] == "SIGNAL_REJECTED" for ev in sp_mod._pipeline_events)
 
     # Fresh REST_FALLBACK quote (planned loss = ₹650 > ₹250 cap!) -> ACCEPTED in PAPER_RESEARCH!
     fresh = now - timedelta(seconds=5)

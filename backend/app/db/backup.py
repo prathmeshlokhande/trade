@@ -12,7 +12,18 @@ from pathlib import Path
 from typing import Any
 from sqlalchemy.orm import Session
 
-from backend.app.db.models import CapitalLedger, Instrument, Order, Position, Trade
+from backend.app.db.models import (
+    AuditLog,
+    CapitalLedger,
+    Instrument,
+    Notification,
+    Order,
+    Position,
+    RiskEvent,
+    Signal,
+    SystemLog,
+    Trade,
+)
 
 DEFAULT_BACKUP_DIR = Path("backups")
 
@@ -38,7 +49,7 @@ def create_ledger_backup(db: Session, backup_dir: Path | str = DEFAULT_BACKUP_DI
 
     inst_map = {i.id: i.symbol for i in db.query(Instrument).all()}
     payload = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "capital_ledger": [
             {
@@ -120,6 +131,70 @@ def create_ledger_backup(db: Session, backup_dir: Path | str = DEFAULT_BACKUP_DI
             }
             for t in db.query(Trade).order_by(Trade.id).all()
         ],
+        "signals": [
+            {
+                "symbol": inst_map.get(s.instrument_id, "NIFTY"),
+                "action": s.action,
+                "option_symbol": s.option_symbol,
+                "strike": float(s.strike) if s.strike is not None else None,
+                "option_type": s.option_type,
+                "expiry_date": s.expiry_date,
+                "signal_score": float(s.signal_score) if s.signal_score is not None else None,
+                "market_regime": s.market_regime,
+                "timeframe": s.timeframe,
+                "justification": s.justification,
+                "risk_factors": s.risk_factors,
+                "rejection_reason": s.rejection_reason,
+                "data_source": s.data_source,
+                "verification_status": s.verification_status,
+                "created_at": s.created_at.isoformat(),
+            }
+            for s in db.query(Signal).order_by(Signal.id).all()
+        ],
+        "risk_events": [
+            {
+                "event_type": r.event_type,
+                "severity": r.severity,
+                "message": r.message,
+                "details_json": r.details_json,
+                "resolved": bool(r.resolved),
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in db.query(RiskEvent).order_by(RiskEvent.id).all()
+        ],
+        "notifications": [
+            {
+                "channel": n.channel,
+                "event_type": n.event_type,
+                "severity": n.severity,
+                "title": n.title,
+                "message": n.message,
+                "status": n.status,
+                "created_at": n.created_at.isoformat(),
+            }
+            for n in db.query(Notification).order_by(Notification.id).all()
+        ],
+        "audit_logs": [
+            {
+                "actor": a.actor,
+                "action": a.action,
+                "resource": a.resource,
+                "status": a.status,
+                "details_json": a.details_json,
+                "created_at": a.created_at.isoformat(),
+            }
+            for a in db.query(AuditLog).order_by(AuditLog.id).all()
+        ],
+        "system_logs": [
+            {
+                "level": l.level,
+                "module": l.module,
+                "message": l.message,
+                "metadata_json": l.metadata_json,
+                "created_at": l.created_at.isoformat(),
+            }
+            for l in db.query(SystemLog).order_by(SystemLog.id).all()
+        ],
     }
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return {
@@ -131,6 +206,11 @@ def create_ledger_backup(db: Session, backup_dir: Path | str = DEFAULT_BACKUP_DI
             "orders": len(payload["orders"]),
             "positions": len(payload["positions"]),
             "trades": len(payload["trades"]),
+            "signals": len(payload["signals"]),
+            "risk_events": len(payload["risk_events"]),
+            "notifications": len(payload["notifications"]),
+            "audit_logs": len(payload["audit_logs"]),
+            "system_logs": len(payload["system_logs"]),
         },
     }
 
@@ -157,7 +237,17 @@ def restore_ledger_backup(db: Session, backup_path: Path | str) -> dict[str, Any
     if default_inst_id is None:
         raise RuntimeError("Instruments table is empty; seed database before restoring backup.")
 
-    restored = {"capital_ledger": 0, "orders": 0, "positions": 0, "trades": 0}
+    restored = {
+        "capital_ledger": 0,
+        "orders": 0,
+        "positions": 0,
+        "trades": 0,
+        "signals": 0,
+        "risk_events": 0,
+        "notifications": 0,
+        "audit_logs": 0,
+        "system_logs": 0,
+    }
 
     existing_refs = {(r.mode, r.reference_id) for r in db.query(CapitalLedger).all() if r.reference_id}
     for r in data.get("capital_ledger", []):
@@ -264,6 +354,106 @@ def restore_ledger_backup(db: Session, backup_path: Path | str) -> dict[str, Any
             )
         )
         restored["positions"] += 1
+
+    # Operational & audit tables (v2.0 backups; safely skipped for v1.0 snapshots).
+    existing_sig = {(s.action, s.option_symbol, _norm_ts(s.created_at)) for s in db.query(Signal).all()}
+    for s in data.get("signals", []):
+        dt = _parse_dt(s.get("created_at")) or datetime.now(timezone.utc)
+        key = (s["action"], s.get("option_symbol"), _norm_ts(dt))
+        if key in existing_sig:
+            continue
+        db.add(
+            Signal(
+                instrument_id=inst_by_sym.get(str(s.get("symbol", "")).upper(), default_inst_id),
+                action=s["action"],
+                option_symbol=s.get("option_symbol"),
+                strike=s.get("strike"),
+                option_type=s.get("option_type"),
+                expiry_date=s.get("expiry_date"),
+                signal_score=s.get("signal_score"),
+                market_regime=s.get("market_regime", "UNCERTAIN"),
+                timeframe=s.get("timeframe", "5m"),
+                justification=s.get("justification", ""),
+                risk_factors=s.get("risk_factors", ""),
+                rejection_reason=s.get("rejection_reason", ""),
+                data_source=s.get("data_source", "BACKUP_RESTORE"),
+                verification_status=s.get("verification_status", "BACKUP_RESTORE"),
+                created_at=dt,
+            )
+        )
+        restored["signals"] += 1
+
+    existing_re = {(r.event_type, r.message, _norm_ts(r.created_at)) for r in db.query(RiskEvent).all()}
+    for r in data.get("risk_events", []):
+        dt = _parse_dt(r.get("created_at")) or datetime.now(timezone.utc)
+        key = (r["event_type"], r["message"], _norm_ts(dt))
+        if key in existing_re:
+            continue
+        db.add(
+            RiskEvent(
+                event_type=r["event_type"],
+                severity=r.get("severity", "INFO"),
+                message=r["message"],
+                details_json=r.get("details_json", "{}"),
+                resolved=bool(r.get("resolved", False)),
+                created_at=dt,
+            )
+        )
+        restored["risk_events"] += 1
+
+    existing_notif = {(n.event_type, n.title, _norm_ts(n.created_at)) for n in db.query(Notification).all()}
+    for n in data.get("notifications", []):
+        dt = _parse_dt(n.get("created_at")) or datetime.now(timezone.utc)
+        key = (n["event_type"], n["title"], _norm_ts(dt))
+        if key in existing_notif:
+            continue
+        db.add(
+            Notification(
+                channel=n.get("channel", "DASHBOARD"),
+                event_type=n["event_type"],
+                severity=n.get("severity", "INFO"),
+                title=n["title"],
+                message=n["message"],
+                status=n.get("status", "RECORDED"),
+                created_at=dt,
+            )
+        )
+        restored["notifications"] += 1
+
+    existing_audit = {(a.action, a.resource, _norm_ts(a.created_at)) for a in db.query(AuditLog).all()}
+    for a in data.get("audit_logs", []):
+        dt = _parse_dt(a.get("created_at")) or datetime.now(timezone.utc)
+        key = (a["action"], a["resource"], _norm_ts(dt))
+        if key in existing_audit:
+            continue
+        db.add(
+            AuditLog(
+                actor=a.get("actor", "system"),
+                action=a["action"],
+                resource=a["resource"],
+                status=a.get("status", "OK"),
+                details_json=a.get("details_json", "{}"),
+                created_at=dt,
+            )
+        )
+        restored["audit_logs"] += 1
+
+    existing_logs = {(l.level, l.module, l.message, _norm_ts(l.created_at)) for l in db.query(SystemLog).all()}
+    for l in data.get("system_logs", []):
+        dt = _parse_dt(l.get("created_at")) or datetime.now(timezone.utc)
+        key = (l["level"], l["module"], l["message"], _norm_ts(dt))
+        if key in existing_logs:
+            continue
+        db.add(
+            SystemLog(
+                level=l["level"],
+                module=l["module"],
+                message=l["message"],
+                metadata_json=l.get("metadata_json", "{}"),
+                created_at=dt,
+            )
+        )
+        restored["system_logs"] += 1
 
     db.commit()
     return {"file": path.name, "restored": restored}
