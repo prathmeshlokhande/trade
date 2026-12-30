@@ -615,6 +615,47 @@ class UpstoxReadOnlyClient:
         resp.raise_for_status()
         return resp.json().get("data", {})
 
+    def fetch_verified_option_quote(self, instrument_key: str, timeout: float = 10.0) -> dict[str, Any] | None:
+        """Fetch actual exchange quote + REAL exchange `last_trade_time` for a single exact instrument key.
+
+        NEVER substitutes server receipt time for exchange timestamp.
+        """
+        if not instrument_key or not self.is_configured():
+            return None
+        data = self.fetch_market_quotes([instrument_key], timeout=timeout)
+        if not isinstance(data, dict) or not data:
+            return None
+        # Upstox returns keys like `NSE_FO:NIFTY26DEC25300CE` (colon instead of pipe) — match by `instrument_token` too.
+        matched = data.get(instrument_key)
+        if matched is None:
+            for _, row in data.items():
+                if isinstance(row, dict) and str(row.get("instrument_token") or "") == instrument_key:
+                    matched = row
+                    break
+        if matched is None and len(data) == 1:
+            matched = next(iter(data.values()))
+        if not isinstance(matched, dict):
+            return None
+        ltp = matched.get("last_price")
+        exch_ts = _to_utc_dt(matched.get("last_trade_time") or matched.get("timestamp"))
+        depth = matched.get("depth") or {}
+        buy_list = depth.get("buy") or []
+        sell_list = depth.get("sell") or []
+        bid = float(buy_list[0]["price"]) if (buy_list and buy_list[0].get("price")) else None
+        ask = float(sell_list[0]["price"]) if (sell_list and sell_list[0].get("price")) else None
+        return {
+            "instrument_key": instrument_key,
+            "ltp": float(ltp) if ltp is not None else None,
+            "bid": bid,
+            "ask": ask,
+            "volume": int(matched["volume"]) if matched.get("volume") is not None else None,
+            "oi": int(matched["oi"]) if matched.get("oi") is not None else None,
+            "exchange_timestamp": _iso_ist(exch_ts),
+            "exchange_dt": exch_ts,
+            "server_received_timestamp": _iso_ist(datetime.now(timezone.utc)),
+            "data_provider": "REST_FALLBACK",
+        }
+
     def fetch_active_expiries_and_lot_size(self, instrument_key: str, timeout: float = 15.0) -> dict[str, Any]:
         """Resolve exact active expiry dates & exchange lot_size/tick_size via official `/v2/option/contract`."""
         if not self.is_configured():
@@ -734,8 +775,21 @@ def _parse_upstox_candles(raw_candles: list[list[Any]]) -> list[dict[str, Any]]:
     return bars
 
 
-def parse_upstox_option_chain_response(symbol: str, payload: dict[str, Any], now_utc: datetime | None = None) -> dict[str, Any]:
-    """Normalize official Upstox V2 `/v2/option/chain` payload with strict single-expiry PCR check."""
+def parse_upstox_option_chain_response(
+    symbol: str,
+    payload: dict[str, Any],
+    now_utc: datetime | None = None,
+    *,
+    ws_connected: bool | None = None,
+    verified_option_exchange_ts: datetime | None = None,
+) -> dict[str, Any]:
+    """Normalize official Upstox V2 `/v2/option/chain` payload with strict single-expiry PCR check.
+
+    CRITICAL DATA INTEGRITY:
+    - NEVER reuses a frozen/disconnected WebSocket timestamp from a prior session!
+    - Only attaches a live WS index timestamp when WS is CONNECTED and tick age <= 60s.
+    - When WS is disconnected, `data_provider` is explicitly marked `REST_FALLBACK` (never `UPSTOX_V3_WS`).
+    """
     now = now_utc or datetime.now(timezone.utc)
     raw_rows = payload.get("data") or []
     if not raw_rows:
@@ -753,8 +807,14 @@ def parse_upstox_option_chain_response(symbol: str, payload: dict[str, Any], now
     expiries_seen: set[str] = set()
     rows: list[dict[str, Any]] = []
     spot_price: float | None = None
-    live_tick = feed_manager.ticks.get(symbol.upper())
-    latest_exch_ts: datetime | None = _to_utc_dt(live_tick.get("exchange_timestamp")) if live_tick else None
+    is_ws_live = feed_manager.ws_connected if ws_connected is None else bool(ws_connected)
+    latest_exch_ts: datetime | None = verified_option_exchange_ts
+    if latest_exch_ts is None and is_ws_live:
+        live_tick = feed_manager.ticks.get(symbol.upper())
+        cand_ts = _to_utc_dt(live_tick.get("exchange_timestamp")) if live_tick else None
+        if cand_ts is not None and abs((now - cand_ts).total_seconds()) <= 60.0:
+            latest_exch_ts = cand_ts
+    provider_label = "UPSTOX_V2_REST" if is_ws_live else "REST_FALLBACK"
 
     for item in raw_rows:
         strike = float(item.get("strike_price") or 0.0)
@@ -826,10 +886,10 @@ def parse_upstox_option_chain_response(symbol: str, payload: dict[str, Any], now
 
     prov_status = classify_feed_status(
         ltp=spot_price,
-        data_provider="UPSTOX_V2_REST",
-        exchange_ts=latest_exch_ts or now,
+        data_provider=provider_label,
+        exchange_ts=latest_exch_ts,
         now_utc=now,
-        ws_connected=True,
+        ws_connected=is_ws_live,
         token_configured=True,
     )
 
@@ -840,14 +900,19 @@ def parse_upstox_option_chain_response(symbol: str, payload: dict[str, Any], now
         "expiry_date": next(iter(expiries_seen)) if consistent_expiry else None,
         "pcr_oi": analytics["pcr_oi"] if analytics else None,
         "pcr_consistent_expiry": consistent_expiry,
-        "data_provider": "UPSTOX_V2_REST",
+        "data_provider": provider_label,
         "data_source": prov_status["status"],
         "status": prov_status["status"],
         "is_live_data": prov_status["is_live_data"],
+        "rest_fallback_active": not is_ws_live,
         "exchange_timestamp": _iso_ist(latest_exch_ts),
         "server_received_timestamp": _iso_ist(now),
         "timestamp_ist": _iso_ist(now),
-        "disclaimer": "Official Upstox V2 Option Chain snapshot (real exchange quotes; Greeks/IV as supplied by Upstox).",
+        "disclaimer": (
+            "Official Upstox V2 Option Chain snapshot (real exchange quotes; Greeks/IV as supplied by Upstox)."
+            if is_ws_live
+            else "REST_FALLBACK active (Upstox V3 WS disconnected). Option entry requires fresh /v2/market-quote/quotes exchange timestamp."
+        ),
         "rows": rows,
         "analytics": analytics,
     }
@@ -936,6 +1001,55 @@ class UpstoxV3FeedManager:
         self._pending_sub_keys: set[str] = set()
         self._pending_unsub_keys: set[str] = set()
         self.on_option_tick: Any = None
+        self.rest_fallback_active: bool = False
+        self.last_rest_fallback_ist: str | None = None
+
+    def refresh_indices_via_rest_fallback(self, client: UpstoxReadOnlyClient | None = None, now_utc: datetime | None = None) -> int:
+        """Explicitly refresh NIFTY/BANKNIFTY/SENSEX/INDIAVIX via REST `/v2/market-quote/quotes` when WS is down.
+
+        Stores `data_provider='REST_FALLBACK'` and uses ONLY actual exchange timestamps — NEVER server receipt time!
+        """
+        cli = client or self.client
+        if not cli.is_configured():
+            return 0
+        now = now_utc or datetime.now(timezone.utc)
+        keys = [v["instrument_key"] for v in INDEX_INSTRUMENT_KEYS.values()]
+        key_to_sym = {v["instrument_key"]: k for k, v in INDEX_INSTRUMENT_KEYS.items()}
+        data = cli.fetch_market_quotes(keys)
+        updated = 0
+        for raw_k, row in (data or {}).items():
+            if not isinstance(row, dict):
+                continue
+            tok = str(row.get("instrument_token") or raw_k.replace(":", "|"))
+            sym = key_to_sym.get(tok)
+            if not sym:
+                continue
+            meta = INDEX_INSTRUMENT_KEYS[sym]
+            ltp = row.get("last_price")
+            exch_ts = _to_utc_dt(row.get("last_trade_time") or row.get("timestamp"))
+            if ltp is None or float(ltp) <= 0:
+                continue
+            ohlc = row.get("ohlc") or {}
+            rec = build_market_record(
+                symbol=sym,
+                instrument_key=meta["instrument_key"],
+                exchange=meta["exchange"],
+                data_provider="REST_FALLBACK",
+                ltp=float(ltp),
+                prev_close=float(ohlc["close"]) if ohlc.get("close") else None,
+                exchange_ts=exch_ts,
+                provider_ts=exch_ts,
+                server_received_ts=now,
+                ws_connected=False,
+                token_configured=True,
+                now_utc=now,
+            )
+            self.ticks[sym] = rec
+            updated += 1
+        if updated > 0:
+            self.rest_fallback_active = True
+            self.last_rest_fallback_ist = _iso_ist(now)
+        return updated
 
     def subscribe_option_contract(self, instrument_key: str | None, meta: dict[str, Any] | None = None) -> None:
         if not instrument_key:
@@ -973,6 +1087,8 @@ class UpstoxV3FeedManager:
         self.last_error = ""
         self.last_ws_message_ts = None
         self.duplicate_ticks_rejected = 0
+        self.rest_fallback_active = False
+        self.last_rest_fallback_ist = None
         self.dq.reset_state()
 
     def ingest_feed_response(
@@ -1134,13 +1250,15 @@ class UpstoxV3FeedManager:
             overall_live = False
 
         return {
-            "data_provider": "UPSTOX_V3_WS" if self.ws_connected else ("UPSTOX_READ_ONLY" if token_ok else "NONE"),
+            "data_provider": "UPSTOX_V3_WS" if self.ws_connected else ("REST_FALLBACK" if self.rest_fallback_active else ("UPSTOX_READ_ONLY" if token_ok else "NONE")),
             "data_source": overall_status,
             "status": overall_status,
             "is_live_data": overall_live,
             "token_configured": token_ok,
             "ws_connected": self.ws_connected,
             "ws_state": self.ws_state,
+            "rest_fallback_active": self.rest_fallback_active,
+            "last_rest_fallback_ist": self.last_rest_fallback_ist,
             "reconnect_attempts": self.reconnect_attempts,
             "last_error": self.last_error or None,
             "duplicate_ticks_rejected": self.duplicate_ticks_rejected,
@@ -1215,6 +1333,7 @@ async def start_upstox_ws_background_task() -> None:
                 async with websockets.connect(uri, ping_interval=20, ping_timeout=20) as ws:
                     feed_manager.ws_connected = True
                     feed_manager.ws_state = "CONNECTED"
+                    feed_manager.rest_fallback_active = False
                     feed_manager.last_error = ""
                     backoff = 1.0
                     sub_keys = list(dict.fromkeys(keys + list(feed_manager.active_option_subscriptions.keys())))
@@ -1280,10 +1399,27 @@ async def start_upstox_ws_background_task() -> None:
                 feed_manager.ws_connected = False
                 feed_manager.ws_state = "DISCONNECTED"
                 feed_manager.reconnect_attempts += 1
-                feed_manager.last_error = f"{type(exc).__name__}: {exc}"
+                err_txt = f"{type(exc).__name__}: {exc}"
+                is_auth_or_403 = any(code in err_txt for code in ("403", "401", "Forbidden", "Unauthorized"))
+                if is_auth_or_403:
+                    err_txt = f"{err_txt} (check token entitlement / concurrent WS limit)"
+                    backoff = max(backoff, 30.0)
+                    max_backoff = 300.0
+                else:
+                    max_backoff = 60.0
+                feed_manager.last_error = err_txt
                 logger.warning("Upstox WS V3 disconnected (%s); reconnecting in %.1fs", feed_manager.last_error, backoff)
+                try:
+                    from backend.app.engines.signal_pipeline import send_dedup_telegram
+                    send_dedup_telegram(
+                        "WS_DISCONNECTED",
+                        f"[WS DISCONNECTED] Upstox V3 WS failed: {err_txt}\nREST_FALLBACK active for market quotes.\nReconnect attempt #{feed_manager.reconnect_attempts} (retry in {int(backoff)}s).",
+                        cooldown_seconds=1800.0,
+                    )
+                except Exception:
+                    pass
                 await asyncio.sleep(backoff)
-                backoff = min(30.0, backoff * 2.0)
+                backoff = min(max_backoff, backoff * 2.0)
     except asyncio.CancelledError:
         feed_manager.ws_connected = False
         feed_manager.ws_state = "DISCONNECTED"

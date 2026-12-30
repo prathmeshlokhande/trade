@@ -28,6 +28,14 @@ from backend.app.engines.paper_research import (
     tick_research_position,
     update_open_position_from_ws_tick,
 )
+from backend.app.engines.signal_pipeline import (
+    describe_ema50_conditions,
+    get_activity_snapshot,
+    mark_eod_alert_sent,
+    record_evaluation,
+    record_pipeline_event,
+    send_dedup_telegram,
+)
 from backend.app.engines.strategies import ALL_STRATEGIES
 from backend.app.engines.upstox_market_data import (
     INDEX_INSTRUMENT_KEYS,
@@ -250,6 +258,20 @@ def run_single_auto_cycle(
         chain_fn = option_chain_fetcher or _fetch_upstox_option_chain
         vix_val = (vix_fetcher or _fetch_upstox_vix)()
 
+        # Explicit REST fallback refresh when Upstox V3 WS is disconnected (NEVER spoofed as WEBSOCKET_LIVE!).
+        if not using_injected and not feed_manager.ws_connected and UpstoxReadOnlyClient().is_configured():
+            try:
+                cnt = feed_manager.refresh_indices_via_rest_fallback(now_utc=now_utc)
+                if cnt > 0:
+                    _state["last_data_status"] = "REST_FALLBACK"
+                    send_dedup_telegram(
+                        "REST_FALLBACK_ACTIVE",
+                        f"[REST_FALLBACK ACTIVE] Upstox V3 WS disconnected ({feed_manager.last_error or 'unavailable'}).\nRefreshing NIFTY/BANKNIFTY/SENSEX/VIX via Upstox REST quotes ({cnt}/4).",
+                        cooldown_seconds=1800.0,
+                    )
+            except Exception as exc_fb:
+                logger.warning("REST fallback index refresh error: %s", exc_fb)
+
         # 1. Monitor any open DEMO position using ONLY ACTUAL option chain LTP (no Black-Scholes proxy!).
         demo_result: dict[str, Any] | None = None
         open_pos = db.query(Position).filter(Position.mode == "DEMO", Position.status == "OPEN").first()
@@ -427,19 +449,86 @@ def run_single_auto_cycle(
                         continue
                     any_feed_ok = True
                     latest_ts_r = int(df_r["timestamp"].iloc[-1])
+                    cond_r = describe_ema50_conditions(df_r)
                     for strat_r in strat_instances:
                         sig_r = strat_r.evaluate(df_r, {"vix": vix_val or 0.0, "pcr_oi": chain_r.get("pcr_oi") or 0.0})
                         if sig_r.action not in ("BUY CALL", "BUY PUT"):
+                            record_evaluation(
+                                symbol=sym_r,
+                                strategy_code=strat_r.code,
+                                conditions=cond_r,
+                                direction="NONE",
+                                signal_generated=False,
+                                validation_result="NO_SIGNAL",
+                                rejection_reason=sig_r.rationale[:120],
+                                bar_ts=latest_ts_r,
+                                now_utc=now_utc,
+                            )
                             continue
                         opt_r = "CE" if sig_r.action == "BUY CALL" else "PE"
+                        dedup_sig = f"PRES-SIG-{sym_r}-{strat_r.code}-{opt_r}-{latest_ts_r}"
+                        record_pipeline_event(
+                            "SIGNAL_DETECTED",
+                            symbol=sym_r,
+                            contract=f"{sym_r} {opt_r}",
+                            mode=RESEARCH_MODE_NAME,
+                            strategy_code=strat_r.code,
+                            reason=sig_r.rationale[:140],
+                            dedup_key=dedup_sig,
+                            now_utc=now_utc,
+                        )
+                        try:
+                            send_dedup_telegram(
+                                dedup_sig,
+                                f"[SIGNAL DETECTED] {sym_r} {opt_r} ({strat_r.code})\n{sig_r.rationale[:160]}",
+                                cooldown_seconds=300.0,
+                            )
+                        except Exception:
+                            pass
+
                         leg_r = _find_verified_atm_leg(chain_r, opt_r)
                         if not leg_r:
+                            record_evaluation(symbol=sym_r, strategy_code=strat_r.code, conditions=cond_r, direction=opt_r, signal_generated=True, validation_result="REJECTED", rejection_reason="NO_VERIFIED_OPTION_QUOTE", bar_ts=latest_ts_r, now_utc=now_utc)
+                            record_pipeline_event("SIGNAL_REJECTED", symbol=sym_r, contract=f"{sym_r} {opt_r}", mode=RESEARCH_MODE_NAME, strategy_code=strat_r.code, reason="NO_VERIFIED_OPTION_QUOTE (missing LTP/bid/ask/OI)", dedup_key=f"REJ-{dedup_sig}", now_utc=now_utc)
                             continue
                         exp_r = validate_expiry_date(str(leg_r["expiry_date"] or ""), as_of=now_ist.date())
                         if not exp_r["valid"]:
+                            record_evaluation(symbol=sym_r, strategy_code=strat_r.code, conditions=cond_r, direction=opt_r, signal_generated=True, validation_result="REJECTED", rejection_reason=exp_r["reason"], bar_ts=latest_ts_r, now_utc=now_utc)
+                            record_pipeline_event("SIGNAL_REJECTED", symbol=sym_r, contract=f"{sym_r} {int(leg_r['strike'])} {opt_r}", mode=RESEARCH_MODE_NAME, strategy_code=strat_r.code, reason=exp_r["reason"], dedup_key=f"REJ-{dedup_sig}", now_utc=now_utc)
                             continue
+
+                        record_pipeline_event(
+                            "MARKET_DATA_VALIDATING",
+                            symbol=sym_r,
+                            contract=f"{sym_r} {leg_r['expiry_date']} {int(leg_r['strike'])} {opt_r}",
+                            mode=RESEARCH_MODE_NAME,
+                            strategy_code=strat_r.code,
+                            reason=f"Validating actual exchange timestamp ({chain_r.get('data_provider', 'REST_FALLBACK')})",
+                            now_utc=now_utc,
+                        )
+                        # NEVER reuse frozen yesterday WS timestamp!
+                        eff_provider = str(chain_r.get("data_provider") or "REST_FALLBACK")
+                        eff_exch_dt = _to_utc_dt(chain_r.get("exchange_timestamp"))
                         ep_r = leg_r["ltp"]
+                        bid_r, ask_r = leg_r["bid"], leg_r["ask"]
+                        if (eff_exch_dt is None or (now_utc - eff_exch_dt).total_seconds() > 60.0) and not using_injected and leg_r.get("instrument_key"):
+                            try:
+                                fresh_q = UpstoxReadOnlyClient().fetch_verified_option_quote(str(leg_r["instrument_key"]))
+                                if fresh_q and fresh_q.get("exchange_dt") is not None:
+                                    eff_exch_dt = fresh_q["exchange_dt"]
+                                    eff_provider = "REST_FALLBACK"
+                                    if fresh_q.get("ltp") and fresh_q["ltp"] > 0:
+                                        ep_r = float(fresh_q["ltp"])
+                                    if fresh_q.get("bid") and fresh_q["bid"] > 0:
+                                        bid_r = float(fresh_q["bid"])
+                                    if fresh_q.get("ask") and fresh_q["ask"] >= (bid_r or 0):
+                                        ask_r = float(fresh_q["ask"])
+                            except Exception as exc_q:
+                                logger.warning("REST quote timestamp lookup failed for %s: %s", leg_r.get("instrument_key"), exc_q)
+
                         sl_r = round(ep_r * 0.90, 2)
+                        # Projected technical target (1:3 R:R gross) so post-charge net RR >= 1:2 is strictly verified!
+                        tp_proj = round(ep_r + 3.0 * (ep_r - sl_r), 2)
                         rr = submit_research_entry(
                             db,
                             symbol=sym_r,
@@ -448,16 +537,28 @@ def run_single_auto_cycle(
                             expiry_date=str(leg_r["expiry_date"]),
                             entry_price=ep_r,
                             technical_stop_loss=sl_r,
-                            bid=leg_r["bid"],
-                            ask=leg_r["ask"],
+                            planned_target_price=tp_proj,
+                            bid=bid_r,
+                            ask=ask_r,
                             volume=leg_r["volume"],
                             open_interest=leg_r["oi"],
                             strategy_code=strat_r.code,
                             exit_method=DEFAULT_EXIT_METHOD,
-                            data_source_label=chain_r.get("data_provider", "UPSTOX_V2_REST"),
-                            exchange_timestamp=_to_utc_dt(chain_r.get("exchange_timestamp")),
+                            data_source_label=eff_provider,
+                            exchange_timestamp=eff_exch_dt,
                             instrument_key=leg_r.get("instrument_key"),
                             signal_bar_ts=latest_ts_r,
+                            now_utc=now_utc,
+                        )
+                        record_evaluation(
+                            symbol=sym_r,
+                            strategy_code=strat_r.code,
+                            conditions=cond_r,
+                            direction=opt_r,
+                            signal_generated=True,
+                            validation_result="ACCEPTED" if rr.get("accepted") else "REJECTED",
+                            rejection_reason="" if rr.get("accepted") else ", ".join(rr.get("rejection_reasons") or []),
+                            bar_ts=latest_ts_r,
                             now_utc=now_utc,
                         )
                         if rr.get("accepted"):
@@ -477,6 +578,27 @@ def run_single_auto_cycle(
             _state["last_successful_cycle_ist"] = now_ist.isoformat()
             _state["consecutive_errors"] = 0
             _state["last_decision"] = "EOD_ENTRY_CUTOFF_1515"
+            # Send ONE concise Telegram EOD summary per trading day (even if 0 trades executed!).
+            if now_ist.hour == 15 and now_ist.minute >= 16 and mark_eod_alert_sent(now_ist.date().isoformat()):
+                try:
+                    from backend.app.engines.paper_research import build_live_paper_snapshot
+                    snap = build_live_paper_snapshot(db, RESEARCH_MODE_NAME)
+                    act = get_activity_snapshot()
+                    st = act["daily_signal_stats"]
+                    sm = snap["summary"]
+                    send_dedup_telegram(
+                        f"EOD_SUMMARY:{now_ist.date().isoformat()}",
+                        (
+                            f"[EOD SUMMARY {now_ist.date().isoformat()}] PAPER_RESEARCH\n"
+                            f"Signals: {st['detected']} detected | {st['accepted']} accepted | {st['rejected']} rejected\n"
+                            f"Trades Today: {sm['today_closed_trades']} closed ({sm['today_winning_trades']}W/{sm['today_losing_trades']}L)\n"
+                            f"Daily Net P&L: INR {sm['today_realized_pnl']:+.2f} | Charges: INR {sm['today_charges']:.2f}\n"
+                            f"Balance: INR {sm['current_capital']:.2f}"
+                        ),
+                        cooldown_seconds=86000.0,
+                    )
+                except Exception:
+                    pass
             return {"decision": "EOD_ENTRY_CUTOFF_1515", "executed": False, "paper_research": research_result}
 
         if any_feed_ok:
@@ -501,6 +623,14 @@ def run_single_auto_cycle(
         _state["last_error"] = f"{type(exc).__name__}: {exc}"
         _state["last_decision"] = "ERROR_WILL_RECOVER"
         logger.exception("Auto-trader cycle error")
+        try:
+            send_dedup_telegram(
+                f"SCHEDULER_ERROR:{type(exc).__name__}",
+                f"[SCHEDULER ERROR] {type(exc).__name__}: {exc}\nWatchdog will auto-recover.",
+                cooldown_seconds=900.0,
+            )
+        except Exception:
+            pass
         return {"decision": "ERROR", "executed": False, "error": _state["last_error"]}
     finally:
         db.close()

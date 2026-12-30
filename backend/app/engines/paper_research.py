@@ -25,6 +25,7 @@ from backend.app.engines.charges import calculate_option_round_trip_charges
 from backend.app.engines.dynamic_exits import EXIT_METHODS, evaluate_dynamic_exit
 from backend.app.engines.market_calendar import validate_expiry_date
 from backend.app.engines.oms import create_idempotent_order, transition_order
+from backend.app.engines.signal_pipeline import record_pipeline_event, send_dedup_telegram
 from backend.app.engines.telegram_notifier import format_trade_alert, send_telegram_message
 from backend.app.services.audit_service import write_audit, write_notification, write_system_log
 from backend.app.services.risk_service import get_setting
@@ -154,6 +155,7 @@ def submit_research_entry(
     exchange_timestamp: datetime | None = None,
     lot_size_verified: bool = False,
     instrument_key: str | None = None,
+    planned_target_price: float | None = None,
     idempotency_key: str | None = None,
     signal_bar_ts: int | None = None,
     requested_mode: str = MODE_NAME,
@@ -162,41 +164,75 @@ def submit_research_entry(
 ) -> dict:
     """Open an isolated PAPER_RESEARCH CE/PE position.
 
-    - STRICT DATA INTEGRITY: NEVER uses SIMULATED_OPTION_PROXY or fake/unverified option prices
-      for actual market-data paper execution. Returns `NO VERIFIED OPTION DATA` if missing/simulated.
-    - NO fixed per-trade risk cap, NO fixed daily loss cap, NO fixed daily trade-count cap.
-    - Blocks duplicate signals on the SAME candle via persistent Order.idempotency_key.
-    - Allows fresh entries immediately after the previous position closes.
+    - STRICT DATA INTEGRITY: accepts UPSTOX_V3_WS, UPSTOX_V2_REST, REST_FALLBACK, or VERIFIED LIVE
+      ONLY with a real, fresh exchange_timestamp (<= 60s old). NEVER uses SIMULATED_OPTION_PROXY.
+    - NO fixed per-trade risk cap (INR 250 disabled), NO fixed daily loss cap, NO daily trade-count cap.
+    - Mandatory technical SL + optional post-charge net RR >= 1:2 check (when `planned_target_price` supplied).
+    - NEVER silently discards a signal: every rejection logs to SystemLog, pipeline timeline, Notification & dedup Telegram.
     """
     assert_not_live(requested_mode)
     now = now_utc or datetime.now(timezone.utc)
     src_upper = (data_source_label or "").upper()
-    verified_providers = {"UPSTOX_V2_REST", "UPSTOX_V3_WS", "VERIFIED LIVE"}
+    verified_providers = {"UPSTOX_V2_REST", "UPSTOX_V3_WS", "REST_FALLBACK", "VERIFIED LIVE"}
+    contract_lbl = f"{symbol.upper()} {expiry_date} {int(strike)} {option_type.upper()}"
+
+    def _reject(rej_reasons: list[str], decision: str = "NO TRADE", extra: dict | None = None) -> dict:
+        reason_str = ", ".join(rej_reasons)
+        dedup_k = f"PRES-REJ-{symbol.upper()}-{int(strike)}-{option_type.upper()}-{signal_bar_ts or now.strftime('%Y%m%d%H%M')}-{reason_str}"
+        record_pipeline_event(
+            "SIGNAL_REJECTED",
+            symbol=symbol,
+            contract=contract_lbl,
+            mode=MODE_NAME,
+            strategy_code=strategy_code,
+            reason=f"{reason_str} [{data_source_label}]",
+            dedup_key=dedup_k,
+            details={"reasons": rej_reasons, "data_source": data_source_label, **(extra or {})},
+            now_utc=now,
+        )
+        write_system_log(
+            db,
+            "WARN",
+            "paper_research",
+            f"REJECTED {contract_lbl} ({strategy_code}): {reason_str} [{data_source_label}]",
+            metadata={"mode": MODE_NAME, "reasons": rej_reasons, "data_source": data_source_label, **(extra or {})},
+        )
+        write_notification(
+            db,
+            event_type="PAPER_TRADE_REJECTED",
+            title=f"REJECTED {contract_lbl}",
+            message=f"{reason_str} | Strategy: {strategy_code} | Source: {data_source_label}",
+            severity="WARN",
+            channel="DASHBOARD+TELEGRAM",
+        )
+        db.commit()
+        try:
+            send_dedup_telegram(
+                dedup_k,
+                f"[PAPER REJECTED] {contract_lbl} ({strategy_code})\nReason: {reason_str}\nSource: {data_source_label}",
+                cooldown_seconds=300.0,
+            )
+        except Exception:
+            pass
+        return {"accepted": False, "decision": decision, "rejection_reasons": rej_reasons, "data_source": data_source_label, **(extra or {})}
 
     if not _allow_test_fixture:
         if src_upper not in verified_providers:
-            return {
-                "accepted": False,
-                "decision": "NO VERIFIED OPTION DATA",
-                "rejection_reasons": ["NO_VERIFIED_OPTION_DATA", "SIMULATED_OR_UNVERIFIED_SOURCE_BLOCKED"],
-                "data_source": data_source_label,
-            }
+            return _reject(["NO_VERIFIED_OPTION_DATA", "SIMULATED_OR_UNVERIFIED_SOURCE_BLOCKED"], decision="NO VERIFIED OPTION DATA")
         if exchange_timestamp is None:
-            return {
-                "accepted": False,
-                "decision": "NO VERIFIED OPTION DATA",
-                "rejection_reasons": ["MISSING_EXCHANGE_TIMESTAMP"],
-                "data_source": data_source_label,
-            }
+            return _reject(["MISSING_EXCHANGE_TIMESTAMP"], decision="NO VERIFIED OPTION DATA")
         ex_dt = exchange_timestamp if exchange_timestamp.tzinfo else exchange_timestamp.replace(tzinfo=timezone.utc)
         age_s = (now - ex_dt).total_seconds()
         if age_s > 60.0 or age_s < -5.0:
-            return {
-                "accepted": False,
-                "decision": "NO VERIFIED OPTION DATA",
-                "rejection_reasons": ["STALE_OR_INVALID_EXCHANGE_TIMESTAMP"],
-                "data_age_seconds": round(age_s, 2),
-            }
+            try:
+                send_dedup_telegram(
+                    f"STALE_DATA:{symbol.upper()}",
+                    f"[STALE DATA] {contract_lbl} rejected — exchange quote age {age_s:.1f}s (>60s).\nProvider: {data_source_label}",
+                    cooldown_seconds=900.0,
+                )
+            except Exception:
+                pass
+            return _reject(["STALE_OR_INVALID_EXCHANGE_TIMESTAMP"], decision="NO VERIFIED OPTION DATA", extra={"data_age_seconds": round(age_s, 2)})
 
     # 1. Persistent duplicate-signal / repeated-entry protection (per candle or explicit key).
     derived_key = idempotency_key
@@ -259,16 +295,29 @@ def submit_research_entry(
     if available <= 0 or deployed_capital > available:
         reasons.append("INSUFFICIENT_VIRTUAL_CAPITAL")
 
+    # Enforce minimum net post-charge risk-reward ratio (1:2) when target projection is provided.
+    net_rr_val: float | None = None
+    if planned_target_price is not None and entry_price > technical_stop_loss > 0:
+        if planned_target_price <= entry_price:
+            reasons.append("INSUFFICIENT_NET_RISK_REWARD")
+        else:
+            chg_sl = calculate_option_round_trip_charges(entry_price, technical_stop_loss, qty, exchange=inst.exchange, prices_include_spread_slippage=False)
+            chg_tp = calculate_option_round_trip_charges(entry_price, planned_target_price, qty, exchange=inst.exchange, prices_include_spread_slippage=False)
+            net_risk = (entry_price - technical_stop_loss) * qty + chg_sl["total_all_in_cost"]
+            net_reward = (planned_target_price - entry_price) * qty - chg_tp["total_all_in_cost"]
+            net_rr_val = round(net_reward / net_risk, 2) if net_risk > 0 else 0.0
+            if net_reward <= 0 or net_rr_val < 2.0:
+                reasons.append("INSUFFICIENT_NET_RISK_REWARD")
+
     if reasons:
-        write_system_log(
-            db,
-            "WARN",
-            "paper_research",
-            f"REJECTED {symbol} {int(strike)} {option_type} ({strategy_code}): {', '.join(reasons)}",
-            metadata={"mode": MODE_NAME, "deployed_capital": deployed_capital, "available": available, "reasons": reasons},
+        return _reject(
+            reasons,
+            extra={
+                "deployed_capital": deployed_capital,
+                "available_capital": available,
+                "net_rr": net_rr_val,
+            },
         )
-        db.commit()
-        return {"accepted": False, "decision": "NO TRADE", "rejection_reasons": reasons, "deployed_capital": deployed_capital, "available_capital": available}
 
     idem = derived_key or f"PRES-{uuid.uuid4().hex[:12].upper()}"
     trading_symbol = f"{inst.symbol} {expiry_date} {int(strike)} {option_type.upper()}"
@@ -354,6 +403,9 @@ def submit_research_entry(
         channel="DASHBOARD+TELEGRAM",
     )
     db.commit()
+    record_pipeline_event("SIGNAL_VALIDATED", symbol=inst.symbol, contract=trading_symbol, mode=MODE_NAME, strategy_code=strategy_code, reason=f"Validated [{data_source_label}] net_rr={net_rr_val}", dedup_key=f"PRES-VAL-{order.id}", now_utc=now)
+    record_pipeline_event("PAPER_ENTRY_CREATED", symbol=inst.symbol, contract=trading_symbol, mode=MODE_NAME, strategy_code=strategy_code, reason=f"Order #{order.id} qty={qty} @ {entry_price:.2f}", now_utc=now)
+    record_pipeline_event("OPEN", symbol=inst.symbol, contract=trading_symbol, mode=MODE_NAME, strategy_code=strategy_code, reason=f"Position #{pos.id} SL={technical_stop_loss:.2f} [{method}]", now_utc=now)
     try:
         send_telegram_message(buy_alert_text)
     except Exception:
@@ -506,6 +558,8 @@ def tick_research_position(
             channel="DASHBOARD+TELEGRAM",
         )
         db.commit()
+        record_pipeline_event("EXIT_TRIGGERED", symbol=(inst.symbol if inst else pos.trading_symbol.split(" ")[0]), contract=pos.trading_symbol, mode=MODE_NAME, strategy_code=eff_strategy, reason=f"{res['exit_reason']} @ {exit_price:.2f}", now_utc=now)
+        record_pipeline_event("CLOSED", symbol=(inst.symbol if inst else pos.trading_symbol.split(" ")[0]), contract=pos.trading_symbol, mode=MODE_NAME, strategy_code=eff_strategy, reason=f"Net ₹{net:+.2f} (gross ₹{gross:+.2f}, chg ₹{chg['total_all_in_cost']:.2f}) bal ₹{new_bal:.2f}", now_utc=now)
         try:
             send_telegram_message(sell_alert_text)
         except Exception:

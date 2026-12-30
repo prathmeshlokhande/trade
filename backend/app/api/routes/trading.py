@@ -8,6 +8,9 @@ from sqlalchemy.orm import Session
 from backend.app.db.models import Order, Position, RiskEvent, Signal, Trade
 from backend.app.db.session import get_db
 from backend.app.engines.paper_research import build_live_paper_snapshot
+from backend.app.engines.signal_pipeline import get_activity_snapshot
+from backend.app.engines.upstox_market_data import feed_manager
+from backend.app.api.routes.market import get_verified_market_status
 from backend.app.services.risk_service import evaluate_live_readiness
 
 router = APIRouter(prefix="/api/v1/trading", tags=["trading"])
@@ -20,6 +23,31 @@ def live_paper(
 ):
     """Unified real-time live paper trading payload with all 20 open-trade fields & reconciled P&L."""
     return build_live_paper_snapshot(db, mode)
+
+
+@router.get("/activity")
+def live_activity(
+    mode: str = Query(default="PAPER_RESEARCH", pattern="^(PAPER_RESEARCH|PAPER|DEMO)$"),
+    db: Session = Depends(get_db),
+):
+    """Complete live market, strategy evaluations, signal pipeline stages & rejection visibility."""
+    snap = build_live_paper_snapshot(db, mode)
+    act = get_activity_snapshot()
+    mkt = get_verified_market_status()
+    return {
+        "mode": mode,
+        "market_status": {
+            "nse": mkt,
+            "bse": mkt,
+        },
+        "feed_status": snap.get("feed_status"),
+        "rest_fallback_active": feed_manager.rest_fallback_active,
+        "last_rest_fallback_ist": feed_manager.last_rest_fallback_ist,
+        "ws_last_error": feed_manager.last_error or None,
+        "ws_reconnect_attempts": feed_manager.reconnect_attempts,
+        **act,
+        "live_paper": snap,
+    }
 
 
 @router.get("/signals")

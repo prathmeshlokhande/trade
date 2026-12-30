@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, safeFetchJson } from "../lib/api";
 import type { HealthDetailResponse, LivePaperSnapshot, LiveReadiness, StrategyItem, TradingMode } from "../types/api";
+import { LiveActivityPanel } from "../components/LiveActivityPanel";
 import { LivePaperTradingPanel } from "../components/LivePaperTradingPanel";
 import { Badge, EmptyState, Panel } from "../components/ui";
 
@@ -11,16 +12,19 @@ export function SignalsScreen() {
     api.getSignals().then((r) => { setItems(r.items); setNote(r.note); }).catch(() => {});
   }, []);
   return (
-    <Panel title="Trading Signals" subtitle={note || "Explainable decision engine outputs"}>
-      {items.length === 0 ? (
-        <EmptyState
-          title="No trading signals generated"
-          description="Signals are never generated using simulated, stale, or incomplete market data. The sole active strategy (EMA50_ENGULFING) scans verified Upstox candles during market hours."
-        />
-      ) : (
-        <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
-      )}
-    </Panel>
+    <div className="space-y-4">
+      <LiveActivityPanel selectedMode="PAPER_RESEARCH" />
+      <Panel title="Persisted Signal Records" subtitle={note || "Explainable decision engine outputs"}>
+        {items.length === 0 ? (
+          <EmptyState
+            title="No persisted signal rows yet"
+            description="Live evaluations, rejections & pipeline transitions appear above automatically during market hours."
+          />
+        ) : (
+          <pre className="text-xs">{JSON.stringify(items, null, 2)}</pre>
+        )}
+      </Panel>
+    </div>
   );
 }
 

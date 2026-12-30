@@ -12,6 +12,7 @@ import type {
   WatchQuote,
 } from "../types/api";
 import { CandlestickChart } from "../components/CandlestickChart";
+import { LiveActivityPanel } from "../components/LiveActivityPanel";
 import { LivePaperTradingPanel } from "../components/LivePaperTradingPanel";
 import { Badge, DataStatusBadge, EmptyState, formatINR, KpiCard, Panel, SimulatedNotice } from "../components/ui";
 
@@ -182,6 +183,9 @@ export function OverviewScreen({
         onRefresh={onRefresh}
         compact
       />
+
+      {/* Complete Live Market, Strategy Evaluations & Trade Pipeline Visibility */}
+      <LiveActivityPanel selectedMode={selectedMode} />
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <Panel
