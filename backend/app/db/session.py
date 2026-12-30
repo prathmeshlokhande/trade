@@ -51,9 +51,10 @@ def create_db_engine(database_url: str | None = None):
         {}
         if is_sqlite
         else {
-            # Conservative pool limits safe for Aiven (~14 usable), Supabase Free & Neon Free.
-            "pool_size": 3,
-            "max_overflow": 5,
+            # Conservative pool limits safe for Aiven Free (20 max / ~14 usable, NO PgBouncer),
+            # leaving headroom for migration CLI (1) + pg_dump backup (1) + admin tasks.
+            "pool_size": 2,
+            "max_overflow": 3,
             "pool_timeout": 20,
             "pool_recycle": 240,
         }
