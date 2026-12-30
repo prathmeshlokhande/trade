@@ -21,31 +21,54 @@ def _ensure_sqlite_dir(database_url: str) -> None:
 
 
 def _normalize_database_url(url: str) -> str:
-    """Auto-normalize Render/Neon/Supabase postgres:// URLs for SQLAlchemy + psycopg3."""
-    if url.startswith("postgres://"):
-        return "postgresql+psycopg://" + url[len("postgres://") :]
-    if url.startswith("postgresql://") and "+psycopg" not in url:
-        return "postgresql+psycopg://" + url[len("postgresql://") :]
-    return url
+    """Auto-normalize Render/Neon/Supabase/Aiven URLs for SQLAlchemy + psycopg3 with TLS.
+
+    - Converts postgres:// and postgresql:// -> postgresql+psycopg://
+    - Enforces sslmode=require for remote PostgreSQL hosts unless explicitly set.
+    - Leaves sqlite:/// and localhost/127.0.0.1 URLs unchanged.
+    """
+    norm = url.strip()
+    if norm.startswith("postgres://"):
+        norm = "postgresql+psycopg://" + norm[len("postgres://") :]
+    elif norm.startswith("postgresql://") and "+psycopg" not in norm:
+        norm = "postgresql+psycopg://" + norm[len("postgresql://") :]
+
+    if norm.startswith("postgresql+psycopg://"):
+        is_local = any(h in norm for h in ("@localhost", "@127.0.0.1", "@[::1]"))
+        if not is_local and "sslmode=" not in norm:
+            sep = "&" if "?" in norm else "?"
+            norm = f"{norm}{sep}sslmode=require"
+    return norm
 
 
 def create_db_engine(database_url: str | None = None):
     url = _normalize_database_url(database_url or get_settings().database_url)
     _ensure_sqlite_dir(url)
 
-    connect_args = {}
-    if url.startswith("sqlite"):
-        connect_args = {"check_same_thread": False}
+    is_sqlite = url.startswith("sqlite")
+    connect_args = {"check_same_thread": False} if is_sqlite else {"connect_timeout": 15}
+    pool_kwargs = (
+        {}
+        if is_sqlite
+        else {
+            # Conservative pool limits safe for Aiven (~14 usable), Supabase Free & Neon Free.
+            "pool_size": 3,
+            "max_overflow": 5,
+            "pool_timeout": 20,
+            "pool_recycle": 240,
+        }
+    )
 
     engine = create_engine(
         url,
         echo=False,
         future=True,
-        pool_pre_ping=not url.startswith("sqlite"),
+        pool_pre_ping=not is_sqlite,
         connect_args=connect_args,
+        **pool_kwargs,
     )
 
-    if url.startswith("sqlite"):
+    if is_sqlite:
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragmas(dbapi_connection, _connection_record):
             cursor = dbapi_connection.cursor()

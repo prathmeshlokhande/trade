@@ -24,19 +24,44 @@ from backend.app.engines.upstox_market_data import feed_manager, start_upstox_ws
 
 def init_db() -> None:
     # Ensure ORM models are imported before metadata creation.
+    import logging
+    import time
     from backend.app.db import models as _models  # noqa: F401
+    from backend.app.engines.signal_pipeline import send_dedup_telegram
 
-    Base.metadata.create_all(bind=engine)
-    run_migrations(engine)
+    log = logging.getLogger("bootstrap")
+    last_exc: Exception | None = None
+    for attempt in range(1, 6):
+        try:
+            Base.metadata.create_all(bind=engine)
+            run_migrations(engine)
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            wait_s = min(8.0, float(2 ** (attempt - 1)))
+            log.warning("Database startup attempt %d/5 failed (%s); retrying in %.1fs...", attempt, type(exc).__name__, wait_s)
+            time.sleep(wait_s)
+    if last_exc is not None:
+        raise last_exc
+
     db = SessionLocal()
     try:
         seed_database(db)
         try:
             if db.query(Trade).count() > 0:
-                create_ledger_backup(db)
-        except Exception:
-            # Never block startup if backup directory is unavailable/read-only.
-            pass
+                info = create_ledger_backup(db)
+                log.info("Startup ledger backup created: %s (%s)", info["file"], info["counts"])
+        except Exception as bk_exc:
+            log.warning("Startup ledger backup failed: %s", type(bk_exc).__name__)
+            try:
+                send_dedup_telegram(
+                    "BACKUP_FAILED",
+                    f"[BACKUP FAILED] Startup backup error: {type(bk_exc).__name__}",
+                    cooldown_seconds=3600.0,
+                )
+            except Exception:
+                pass
     finally:
         db.close()
 

@@ -138,8 +138,10 @@ def test_live_open_trade_20_fields_mtm_updates_and_close_reconciliation(client, 
 
 
 def test_database_url_normalization_and_migration_idempotency(tmp_path: Path):
-    assert _normalize_database_url("postgres://u:p@h/db") == "postgresql+psycopg://u:p@h/db"
-    assert _normalize_database_url("postgresql://u:p@h/db") == "postgresql+psycopg://u:p@h/db"
+    assert _normalize_database_url("postgres://u:p@ep-abc.neon.tech/neondb") == "postgresql+psycopg://u:p@ep-abc.neon.tech/neondb?sslmode=require"
+    assert _normalize_database_url("postgresql://u:p@h.supabase.co/db") == "postgresql+psycopg://u:p@h.supabase.co/db?sslmode=require"
+    assert _normalize_database_url("postgresql://u:p@h.aivencloud.com/db?sslmode=verify-full") == "postgresql+psycopg://u:p@h.aivencloud.com/db?sslmode=verify-full"
+    assert _normalize_database_url("postgresql://u:p@localhost:5432/db") == "postgresql+psycopg://u:p@localhost:5432/db"
     assert _normalize_database_url("sqlite:///data/test.db") == "sqlite:///data/test.db"
 
     db_file = tmp_path / "mig_test.db"
