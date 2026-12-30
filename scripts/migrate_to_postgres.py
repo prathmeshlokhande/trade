@@ -13,6 +13,7 @@ Usage (PowerShell / Linux):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,7 @@ def migrate(
     target_url: str,
     source_snapshot: str | None = None,
     source_sqlite: str | None = None,
+    expected_sha256: str | None = None,
 ) -> dict:
     if not source_snapshot and not source_sqlite:
         raise ValueError("Specify either --source-snapshot or --source-sqlite.")
@@ -61,7 +63,15 @@ def migrate(
     tmp_file: Path | None = None
     try:
         if source_snapshot:
-            canonical = convert_render_snapshot_to_backup(source_snapshot)
+            snap_path = Path(source_snapshot)
+            if not snap_path.exists():
+                raise FileNotFoundError(f"Snapshot file not found: {snap_path}")
+            actual_sha = hashlib.sha256(snap_path.read_bytes()).hexdigest().lower()
+            if expected_sha256 and actual_sha != expected_sha256.strip().lower():
+                raise ValueError(
+                    f"Snapshot SHA-256 mismatch! Expected {expected_sha256.lower()}, got {actual_sha}. Aborting migration."
+                )
+            canonical = convert_render_snapshot_to_backup(snap_path)
             fd, name = tempfile.mkstemp(prefix="mig_canonical_", suffix=".json")
             os.close(fd)
             tmp_file = Path(name)
@@ -124,6 +134,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Safe idempotent migration to PostgreSQL via DATABASE_URL")
     parser.add_argument("--source-snapshot", help="Path to API snapshot JSON (e.g. backups/historical_snapshot_2026_12_29.json)")
     parser.add_argument("--source-sqlite", help="Path to source SQLite .db file")
+    parser.add_argument("--expected-sha256", default="", help="Verify snapshot SHA-256 before importing")
     parser.add_argument("--target-env", default="DATABASE_URL", help="Env var holding target database URL (never printed)")
     args = parser.parse_args()
 
@@ -135,6 +146,7 @@ def main() -> None:
         target_url=target_url,
         source_snapshot=args.source_snapshot,
         source_sqlite=args.source_sqlite,
+        expected_sha256=args.expected_sha256 or None,
     )
     print(json.dumps(report, indent=2))
 

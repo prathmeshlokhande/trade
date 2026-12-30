@@ -167,3 +167,34 @@ def test_eod_1515_blocks_new_entry_and_exits_open_position(db_session):
     closed = tick_research_position(db_session, opened["position_id"], 104.0, now_utc=eod_dt)
     assert closed["action"] == "CLOSED"
     assert closed["exit_reason"] == "EOD_SQUAREOFF"
+
+
+def test_migration_maintenance_mode_and_sha256_guard(tmp_path: Path, db_session, monkeypatch):
+    from backend.app.core.config import get_settings
+    from backend.app.db.models import CapitalLedger
+    from backend.app.engines.auto_trader_loop import run_single_auto_cycle
+    from backend.app.engines.paper_research import _ensure_research_ledger
+
+    # 1. Wrong SHA-256 aborts migration BEFORE touching target DB.
+    if SNAPSHOT_PATH.exists():
+        bad_db = tmp_path / "should_not_exist.db"
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            migrate(
+                target_url=f"sqlite:///{bad_db}",
+                source_snapshot=str(SNAPSHOT_PATH),
+                expected_sha256="0" * 64,
+            )
+        assert not bad_db.exists()
+
+    # 2. Maintenance mode blocks default PRES-INIT-001 creation & pauses scheduler.
+    settings = get_settings()
+    monkeypatch.setattr(settings, "migration_maintenance_mode", True)
+    before_cnt = db_session.query(CapitalLedger).filter(CapitalLedger.mode == "PAPER_RESEARCH").count()
+    bal = _ensure_research_ledger(db_session)
+    after_cnt = db_session.query(CapitalLedger).filter(CapitalLedger.mode == "PAPER_RESEARCH").count()
+    assert bal == 25000.0
+    assert after_cnt == before_cnt  # ZERO rows written!
+
+    cyc = run_single_auto_cycle(force_market_open=True)
+    assert cyc["decision"] == "MIGRATION_MAINTENANCE_MODE"
+    assert cyc["executed"] is False

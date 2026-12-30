@@ -226,6 +226,11 @@ def run_single_auto_cycle(
     _state["next_cycle_ist"] = (now_ist + timedelta(seconds=poll_s)).isoformat()
     _state["cycles_completed"] += 1
 
+    if get_settings().migration_maintenance_mode:
+        _state["last_decision"] = "MIGRATION_MAINTENANCE_MODE"
+        _state["last_successful_cycle_ist"] = now_ist.isoformat()
+        return {"decision": "MIGRATION_MAINTENANCE_MODE", "executed": False}
+
     if not force_market_open and not is_market_open_ist(now_ist):
         _state["last_decision"] = "MARKET_CLOSED_IST"
         _state["last_data_status"] = "MARKET_CLOSED"

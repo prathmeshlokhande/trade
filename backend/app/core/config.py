@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     demo_auto_execution_enabled: bool = False
     auto_paper_scheduler_enabled: bool = True
     auto_paper_poll_seconds: int = 60
+    # When true, pauses auto-paper writes and skips auto-creating PAPER_RESEARCH INITIAL row during DB migration.
+    migration_maintenance_mode: bool = False
 
     telegram_enabled: bool = False
     telegram_bot_token: str = ""

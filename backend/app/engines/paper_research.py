@@ -104,6 +104,8 @@ def get_research_config() -> dict:
 
 
 def _ensure_research_ledger(db: Session) -> float:
+    from backend.app.core.config import get_settings
+
     last = (
         db.query(CapitalLedger)
         .filter(CapitalLedger.mode == MODE_NAME)
@@ -112,6 +114,9 @@ def _ensure_research_ledger(db: Session) -> float:
     )
     if last:
         return round(float(last.balance_after), 2)
+    # During DB migration maintenance window, NEVER auto-create a fresh default ₹25,000 ledger row.
+    if get_settings().migration_maintenance_mode:
+        return INITIAL_CAPITAL
     db.add(
         CapitalLedger(
             entry_type="INITIAL",
