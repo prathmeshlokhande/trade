@@ -1,6 +1,6 @@
 """Automated Demo / Official Sandbox Trading Orchestrator.
 
-Maintains a strictly SEPARATE `DEMO` virtual ledger (INR 25,000 starting capital)
+Maintains a strictly SEPARATE `DEMO` virtual ledger (configured `INITIAL_CAPITAL_INR` starting capital)
 isolated from live trading and from forced QA test fixtures.
 Clearly labels provenance:
 - SANDBOX_EXECUTION (real Upstox Sandbox API call)
@@ -12,6 +12,7 @@ Clearly labels provenance:
 from datetime import datetime, timezone
 import uuid
 from sqlalchemy import desc
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import get_settings
@@ -43,9 +44,16 @@ def _ensure_demo_ledger(db: Session) -> float:
         description=f"Isolated Demo / Sandbox starting virtual balance (INR {start_bal:.2f}).",
         verification_status="SANDBOX_EXECUTION",
     )
-    db.add(entry)
-    db.commit()
-    return start_bal
+    try:
+        db.add(entry)
+        db.commit()
+        return start_bal
+    except IntegrityError:
+        db.rollback()
+        existing = db.query(CapitalLedger).filter(CapitalLedger.mode == "DEMO").order_by(desc(CapitalLedger.id)).first()
+        if existing:
+            return round(float(existing.balance_after), 2)
+        raise
 
 
 def _demo_daily_counters(db: Session, now_utc: datetime) -> tuple[int, float]:

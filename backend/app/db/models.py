@@ -8,10 +8,12 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -247,6 +249,16 @@ class Trade(Base):
 
 class CapitalLedger(Base):
     __tablename__ = "capital_ledger"
+    __table_args__ = (
+        Index(
+            "uq_capital_ledger_mode_ref",
+            "mode",
+            "reference_id",
+            unique=True,
+            sqlite_where=text("reference_id IS NOT NULL"),
+            postgresql_where=text("reference_id IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     entry_type: Mapped[str] = mapped_column(String(32), nullable=False)  # INITIAL / DEPOSIT / WITHDRAWAL / REALIZED_PNL / CHARGES

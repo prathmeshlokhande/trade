@@ -10,6 +10,7 @@ MIGRATIONS = [
     ("002_operational_indexes", "Additional composite index for order & trade queries"),
     ("003_position_live_telemetry", "Add strategy_code, lot_size, verification_status to positions"),
     ("004_persistent_signal_pipeline", "Add durable signal_evaluations and signal_pipeline_events tables"),
+    ("005_capital_ledger_unique_ref", "Partial unique index on capital_ledger (mode, reference_id) where reference_id IS NOT NULL"),
 ]
 
 
@@ -57,6 +58,33 @@ def run_migrations(engine: Engine) -> list[str]:
                         _models.SignalEvaluation.__table__,
                         _models.SignalPipelineEvent.__table__,
                     ],
+                )
+            elif version == "005_capital_ledger_unique_ref":
+                dups = conn.execute(
+                    text(
+                        """
+                        SELECT mode, reference_id, COUNT(*) AS cnt
+                        FROM capital_ledger
+                        WHERE reference_id IS NOT NULL
+                        GROUP BY mode, reference_id
+                        HAVING COUNT(*) > 1
+                        """
+                    )
+                ).fetchall()
+                if dups:
+                    dup_desc = ", ".join(f"(mode={r[0]}, reference_id={r[1]}, count={r[2]})" for r in dups)
+                    raise RuntimeError(
+                        f"Cannot create uq_capital_ledger_mode_ref: duplicate non-null (mode, reference_id) rows found: {dup_desc}. "
+                        "Refusing to delete or overwrite historical records."
+                    )
+                conn.execute(
+                    text(
+                        """
+                        CREATE UNIQUE INDEX IF NOT EXISTS uq_capital_ledger_mode_ref
+                        ON capital_ledger (mode, reference_id)
+                        WHERE reference_id IS NOT NULL
+                        """
+                    )
                 )
             conn.execute(
                 text("INSERT INTO schema_migrations (version, description, applied_at) VALUES (:v, :d, :t)"),

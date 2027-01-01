@@ -142,7 +142,7 @@ def get_capital_ledger(mode: str | None = None, db: Session = Depends(get_db)):
     elif selected_mode == "PAPER_RESEARCH":
         starting_capital = 25000.0
     elif selected_mode == "DEMO":
-        starting_capital = 25000.0
+        starting_capital = float(get_settings().initial_capital_inr)
     else:
         starting_capital = float(get_setting(db, "initial_capital_inr", get_settings().initial_capital_inr))
 

@@ -104,6 +104,7 @@ def get_research_config() -> dict:
 
 
 def _ensure_research_ledger(db: Session) -> float:
+    from sqlalchemy.exc import IntegrityError
     from backend.app.core.config import get_settings
 
     last = (
@@ -117,19 +118,31 @@ def _ensure_research_ledger(db: Session) -> float:
     # During DB migration maintenance window, NEVER auto-create a fresh default ₹25,000 ledger row.
     if get_settings().migration_maintenance_mode:
         return INITIAL_CAPITAL
-    db.add(
-        CapitalLedger(
-            entry_type="INITIAL",
-            amount=INITIAL_CAPITAL,
-            balance_after=INITIAL_CAPITAL,
-            mode=MODE_NAME,
-            reference_id="PRES-INIT-001",
-            description="Isolated UNRESTRICTED PAPER_RESEARCH starting virtual capital (INR 25,000).",
-            verification_status="PAPER_INITIAL",
+    try:
+        db.add(
+            CapitalLedger(
+                entry_type="INITIAL",
+                amount=INITIAL_CAPITAL,
+                balance_after=INITIAL_CAPITAL,
+                mode=MODE_NAME,
+                reference_id="PRES-INIT-001",
+                description="Isolated UNRESTRICTED PAPER_RESEARCH starting virtual capital (INR 25,000).",
+                verification_status="PAPER_INITIAL",
+            )
         )
-    )
-    db.commit()
-    return INITIAL_CAPITAL
+        db.commit()
+        return INITIAL_CAPITAL
+    except IntegrityError:
+        db.rollback()
+        existing = (
+            db.query(CapitalLedger)
+            .filter(CapitalLedger.mode == MODE_NAME)
+            .order_by(desc(CapitalLedger.id))
+            .first()
+        )
+        if existing:
+            return round(float(existing.balance_after), 2)
+        raise
 
 
 def _trades_today(db: Session, now_utc: datetime) -> int:

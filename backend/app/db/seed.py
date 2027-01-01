@@ -1,6 +1,7 @@
 """Idempotent database seed data for Phase 2 initialization."""
 
 import json
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import get_settings
@@ -119,19 +120,24 @@ def seed_database(db: Session) -> None:
                 )
             )
 
-    # 5. Initial capital ledger entry (from configured INITIAL_CAPITAL_INR)
+    # 5. Initial capital ledger entry (from configured INITIAL_CAPITAL_INR) — concurrency-safe
     if db.query(CapitalLedger).count() == 0:
-        db.add(
-            CapitalLedger(
-                entry_type="INITIAL",
-                amount=settings.initial_capital_inr,
-                balance_after=settings.initial_capital_inr,
-                mode="PAPER",
-                reference_id="INIT-001",
-                description=f"Initial virtual paper trading capital (INR {settings.initial_capital_inr:,.2f}).",
-                verification_status="SIMULATED",
-            )
-        )
+        try:
+            with db.begin_nested():
+                db.add(
+                    CapitalLedger(
+                        entry_type="INITIAL",
+                        amount=settings.initial_capital_inr,
+                        balance_after=settings.initial_capital_inr,
+                        mode="PAPER",
+                        reference_id="INIT-001",
+                        description=f"Initial virtual paper trading capital (INR {settings.initial_capital_inr:,.2f}).",
+                        verification_status="SIMULATED",
+                    )
+                )
+                db.flush()
+        except IntegrityError:
+            pass
 
     # 6. Initial system log & notification (transparent startup audit)
     if db.query(SystemLog).count() == 0:
