@@ -60,7 +60,8 @@ def migrate(
     if not source_snapshot and not source_sqlite:
         raise ValueError("Specify either --source-snapshot or --source-sqlite.")
 
-    tmp_file: Path | None = None
+    tmp_files: list[Path] = []
+    tmp_dirs: list[tempfile.TemporaryDirectory] = []
     try:
         if source_snapshot:
             snap_path = Path(source_snapshot)
@@ -75,6 +76,7 @@ def migrate(
             fd, name = tempfile.mkstemp(prefix="mig_canonical_", suffix=".json")
             os.close(fd)
             tmp_file = Path(name)
+            tmp_files.append(tmp_file)
             tmp_file.write_text(json.dumps(canonical, indent=2), encoding="utf-8")
             backup_path = tmp_file
             source_counts = {
@@ -88,12 +90,11 @@ def migrate(
             SrcSession = sessionmaker(bind=src_eng)
             src_db = SrcSession()
             try:
-                fd, name = tempfile.mkstemp(prefix="mig_sqlite_", suffix=".json")
-                os.close(fd)
-                tmp_dir = Path(name).parent
-                info = create_ledger_backup(src_db, backup_dir=tmp_dir)
+                tmp_dir_obj = tempfile.TemporaryDirectory(prefix="mig_sqlite_")
+                tmp_dirs.append(tmp_dir_obj)
+                info = create_ledger_backup(src_db, backup_dir=tmp_dir_obj.name)
                 backup_path = Path(info["path"])
-                tmp_file = backup_path
+                tmp_files.append(backup_path)
                 source_counts = info["counts"]
             finally:
                 src_db.close()
@@ -123,9 +124,15 @@ def migrate(
             "after": after,
         }
     finally:
-        if tmp_file and tmp_file.exists():
+        for tf in tmp_files:
             try:
-                tmp_file.unlink()
+                if tf.exists():
+                    tf.unlink()
+            except OSError:
+                pass
+        for td in tmp_dirs:
+            try:
+                td.cleanup()
             except OSError:
                 pass
 

@@ -7,7 +7,7 @@ from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import get_settings
-from backend.app.db.models import BacktestRun, CapitalLedger, Trade
+from backend.app.db.models import BacktestRun, CapitalLedger, Position, Trade
 from backend.app.db.session import get_db
 from backend.app.schemas.api import CapitalEntryRequest
 from backend.app.services.audit_service import write_audit
@@ -117,34 +117,56 @@ def performance_summary(db: Session = Depends(get_db)):
 
 @router.get("/capital-ledger")
 def get_capital_ledger(mode: str | None = None, db: Session = Depends(get_db)):
-    # Always compute summary strictly from the isolated PAPER ledger (never mix DEMO / PAPER_RESEARCH balances!).
-    paper_rows = (
+    valid_modes = ("PAPER", "DEMO", "PAPER_RESEARCH")
+    if mode is None or not mode.strip():
+        selected_mode = "PAPER"
+    else:
+        selected_mode = mode.strip().upper()
+        if selected_mode not in valid_modes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid mode '{mode}'. Allowed values: {', '.join(valid_modes)}.",
+            )
+
+    # Strictly compute BOTH summary AND items from the exact same isolated ledger mode.
+    all_mode_rows = (
         db.query(CapitalLedger)
-        .filter(CapitalLedger.mode == "PAPER")
+        .filter(CapitalLedger.mode == selected_mode)
         .order_by(desc(CapitalLedger.id))
-        .limit(200)
         .all()
     )
-    starting_capital = float(get_setting(db, "initial_capital_inr", get_settings().initial_capital_inr))
-    current_balance = paper_rows[0].balance_after if paper_rows else starting_capital
-    withdrawals = round(sum(abs(r.amount) for r in paper_rows if r.entry_type == "WITHDRAWAL"), 2)
-    charges = round(sum(abs(r.amount) for r in paper_rows if r.entry_type == "CHARGES"), 2)
-    realized = round(sum(r.amount for r in paper_rows if r.entry_type == "REALIZED_PNL"), 2)
+    rows = all_mode_rows[:200]
+    initial_row = next((r for r in reversed(all_mode_rows) if r.entry_type == "INITIAL"), None)
+    if initial_row is not None:
+        starting_capital = round(float(initial_row.amount), 2)
+    elif selected_mode == "PAPER_RESEARCH":
+        starting_capital = 25000.0
+    elif selected_mode == "DEMO":
+        starting_capital = 25000.0
+    else:
+        starting_capital = float(get_setting(db, "initial_capital_inr", get_settings().initial_capital_inr))
 
-    q = db.query(CapitalLedger)
-    if mode and mode.upper() in ("PAPER", "DEMO", "PAPER_RESEARCH"):
-        q = q.filter(CapitalLedger.mode == mode.upper())
-    rows = q.order_by(desc(CapitalLedger.id)).limit(200).all()
+    current_balance = round(float(all_mode_rows[0].balance_after), 2) if all_mode_rows else starting_capital
+    open_positions = db.query(Position).filter(Position.mode == selected_mode, Position.status == "OPEN").all()
+    invested_capital = round(sum(float(p.deployed_capital) for p in open_positions), 2)
+    unrealized_profit = round(sum(float(p.unrealized_pnl) for p in open_positions), 2)
+    available_capital = round(current_balance - invested_capital, 2)
+    withdrawals = round(sum(abs(r.amount) for r in all_mode_rows if r.entry_type == "WITHDRAWAL"), 2)
+    ledger_charges = round(sum(abs(r.amount) for r in all_mode_rows if r.entry_type == "CHARGES"), 2)
+    mode_trades = db.query(Trade).filter(Trade.mode == selected_mode).all()
+    trade_charges = round(sum(float(t.total_charges) for t in mode_trades), 2)
+    charges = ledger_charges if ledger_charges > 0 else trade_charges
+    realized = round(sum(r.amount for r in all_mode_rows if r.entry_type == "REALIZED_PNL"), 2)
 
     return {
         "summary": {
-            "mode": "PAPER",
+            "mode": selected_mode,
             "starting_capital": starting_capital,
-            "current_capital": round(float(current_balance), 2),
-            "available_capital": round(float(current_balance), 2),
-            "invested_capital": 0.0,
+            "current_capital": current_balance,
+            "available_capital": available_capital,
+            "invested_capital": invested_capital,
             "realized_profit": realized,
-            "unrealized_profit": 0.0,
+            "unrealized_profit": unrealized_profit,
             "trading_charges": charges,
             "withdrawals": withdrawals,
             "reinvest_profits": bool(get_setting(db, "reinvest_profits", False)),

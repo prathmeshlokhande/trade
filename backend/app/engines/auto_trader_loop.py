@@ -457,6 +457,8 @@ def run_single_auto_cycle(
                     cond_r = describe_ema50_conditions(df_r)
                     for strat_r in strat_instances:
                         sig_r = strat_r.evaluate(df_r, {"vix": vix_val or 0.0, "pcr_oi": chain_r.get("pcr_oi") or 0.0})
+                        chain_prov = str(chain_r.get("data_provider") or "REST_FALLBACK")
+                        chain_exch_dt = _to_utc_dt(chain_r.get("exchange_timestamp"))
                         if sig_r.action not in ("BUY CALL", "BUY PUT"):
                             record_evaluation(
                                 symbol=sym_r,
@@ -467,7 +469,10 @@ def run_single_auto_cycle(
                                 validation_result="NO_SIGNAL",
                                 rejection_reason=sig_r.rationale[:120],
                                 bar_ts=latest_ts_r,
+                                data_provider=chain_prov,
+                                exchange_timestamp=chain_exch_dt,
                                 now_utc=now_utc,
+                                db=db,
                             )
                             continue
                         opt_r = "CE" if sig_r.action == "BUY CALL" else "PE"
@@ -478,9 +483,14 @@ def run_single_auto_cycle(
                             contract=f"{sym_r} {opt_r}",
                             mode=RESEARCH_MODE_NAME,
                             strategy_code=strat_r.code,
+                            direction=opt_r,
                             reason=sig_r.rationale[:140],
                             dedup_key=dedup_sig,
+                            signal_uid=dedup_sig,
+                            data_provider=chain_prov,
+                            exchange_timestamp=chain_exch_dt,
                             now_utc=now_utc,
+                            db=db,
                         )
                         try:
                             send_dedup_telegram(
@@ -493,13 +503,13 @@ def run_single_auto_cycle(
 
                         leg_r = _find_verified_atm_leg(chain_r, opt_r)
                         if not leg_r:
-                            record_evaluation(symbol=sym_r, strategy_code=strat_r.code, conditions=cond_r, direction=opt_r, signal_generated=True, validation_result="REJECTED", rejection_reason="NO_VERIFIED_OPTION_QUOTE", bar_ts=latest_ts_r, now_utc=now_utc)
-                            record_pipeline_event("SIGNAL_REJECTED", symbol=sym_r, contract=f"{sym_r} {opt_r}", mode=RESEARCH_MODE_NAME, strategy_code=strat_r.code, reason="NO_VERIFIED_OPTION_QUOTE (missing LTP/bid/ask/OI)", dedup_key=f"REJ-{dedup_sig}", now_utc=now_utc)
+                            record_evaluation(symbol=sym_r, strategy_code=strat_r.code, conditions=cond_r, direction=opt_r, signal_generated=True, validation_result="REJECTED", rejection_reason="NO_VERIFIED_OPTION_QUOTE", bar_ts=latest_ts_r, data_provider=chain_prov, exchange_timestamp=chain_exch_dt, signal_uid=dedup_sig, now_utc=now_utc, db=db)
+                            record_pipeline_event("SIGNAL_REJECTED", symbol=sym_r, contract=f"{sym_r} {opt_r}", mode=RESEARCH_MODE_NAME, strategy_code=strat_r.code, direction=opt_r, reason="NO_VERIFIED_OPTION_QUOTE (missing LTP/bid/ask/OI)", dedup_key=f"REJ-{dedup_sig}", signal_uid=dedup_sig, data_provider=chain_prov, exchange_timestamp=chain_exch_dt, now_utc=now_utc, db=db)
                             continue
                         exp_r = validate_expiry_date(str(leg_r["expiry_date"] or ""), as_of=now_ist.date())
                         if not exp_r["valid"]:
-                            record_evaluation(symbol=sym_r, strategy_code=strat_r.code, conditions=cond_r, direction=opt_r, signal_generated=True, validation_result="REJECTED", rejection_reason=exp_r["reason"], bar_ts=latest_ts_r, now_utc=now_utc)
-                            record_pipeline_event("SIGNAL_REJECTED", symbol=sym_r, contract=f"{sym_r} {int(leg_r['strike'])} {opt_r}", mode=RESEARCH_MODE_NAME, strategy_code=strat_r.code, reason=exp_r["reason"], dedup_key=f"REJ-{dedup_sig}", now_utc=now_utc)
+                            record_evaluation(symbol=sym_r, strategy_code=strat_r.code, conditions=cond_r, direction=opt_r, signal_generated=True, validation_result="REJECTED", rejection_reason=exp_r["reason"], bar_ts=latest_ts_r, data_provider=chain_prov, exchange_timestamp=chain_exch_dt, signal_uid=dedup_sig, now_utc=now_utc, db=db)
+                            record_pipeline_event("SIGNAL_REJECTED", symbol=sym_r, contract=f"{sym_r} {int(leg_r['strike'])} {opt_r}", mode=RESEARCH_MODE_NAME, strategy_code=strat_r.code, direction=opt_r, reason=exp_r["reason"], dedup_key=f"REJ-{dedup_sig}", signal_uid=dedup_sig, data_provider=chain_prov, exchange_timestamp=chain_exch_dt, now_utc=now_utc, db=db)
                             continue
 
                         record_pipeline_event(
@@ -508,12 +518,17 @@ def run_single_auto_cycle(
                             contract=f"{sym_r} {leg_r['expiry_date']} {int(leg_r['strike'])} {opt_r}",
                             mode=RESEARCH_MODE_NAME,
                             strategy_code=strat_r.code,
-                            reason=f"Validating actual exchange timestamp ({chain_r.get('data_provider', 'REST_FALLBACK')})",
+                            direction=opt_r,
+                            reason=f"Validating actual exchange timestamp ({chain_prov})",
+                            signal_uid=dedup_sig,
+                            data_provider=chain_prov,
+                            exchange_timestamp=chain_exch_dt,
                             now_utc=now_utc,
+                            db=db,
                         )
                         # NEVER reuse frozen yesterday WS timestamp!
-                        eff_provider = str(chain_r.get("data_provider") or "REST_FALLBACK")
-                        eff_exch_dt = _to_utc_dt(chain_r.get("exchange_timestamp"))
+                        eff_provider = chain_prov
+                        eff_exch_dt = chain_exch_dt
                         ep_r = leg_r["ltp"]
                         bid_r, ask_r = leg_r["bid"], leg_r["ask"]
                         if (eff_exch_dt is None or (now_utc - eff_exch_dt).total_seconds() > 60.0) and not using_injected and leg_r.get("instrument_key"):
@@ -564,7 +579,11 @@ def run_single_auto_cycle(
                             validation_result="ACCEPTED" if rr.get("accepted") else "REJECTED",
                             rejection_reason="" if rr.get("accepted") else ", ".join(rr.get("rejection_reasons") or []),
                             bar_ts=latest_ts_r,
+                            data_provider=eff_provider,
+                            exchange_timestamp=eff_exch_dt,
+                            signal_uid=dedup_sig,
                             now_utc=now_utc,
+                            db=db,
                         )
                         if rr.get("accepted"):
                             research_result = rr
@@ -588,7 +607,7 @@ def run_single_auto_cycle(
                 try:
                     from backend.app.engines.paper_research import build_live_paper_snapshot
                     snap = build_live_paper_snapshot(db, RESEARCH_MODE_NAME)
-                    act = get_activity_snapshot()
+                    act = get_activity_snapshot(db=db)
                     st = act["daily_signal_stats"]
                     sm = snap["summary"]
                     send_dedup_telegram(

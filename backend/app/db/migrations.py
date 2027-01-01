@@ -9,6 +9,7 @@ MIGRATIONS = [
     ("001_initial_19_tables", "Core 19-table normalized SQLAlchemy schema"),
     ("002_operational_indexes", "Additional composite index for order & trade queries"),
     ("003_position_live_telemetry", "Add strategy_code, lot_size, verification_status to positions"),
+    ("004_persistent_signal_pipeline", "Add durable signal_evaluations and signal_pipeline_events tables"),
 ]
 
 
@@ -47,6 +48,16 @@ def run_migrations(engine: Engine) -> list[str]:
                 _ensure_column(conn, "positions", "strategy_code", "VARCHAR(48)")
                 _ensure_column(conn, "positions", "lot_size", "INTEGER")
                 _ensure_column(conn, "positions", "verification_status", "VARCHAR(32)")
+            elif version == "004_persistent_signal_pipeline":
+                from backend.app.db import models as _models  # noqa: F401
+                from backend.app.db.session import Base
+                Base.metadata.create_all(
+                    bind=conn,
+                    tables=[
+                        _models.SignalEvaluation.__table__,
+                        _models.SignalPipelineEvent.__table__,
+                    ],
+                )
             conn.execute(
                 text("INSERT INTO schema_migrations (version, description, applied_at) VALUES (:v, :d, :t)"),
                 {"v": version, "d": desc, "t": datetime.now(timezone.utc).isoformat()},

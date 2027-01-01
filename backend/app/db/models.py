@@ -1,8 +1,9 @@
-"""Normalized 19-table ORM schema compatible with SQLite and PostgreSQL."""
+"""Normalized 21-table ORM schema compatible with SQLite and PostgreSQL."""
 
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Float,
@@ -329,3 +330,53 @@ class SystemLog(Base):
     message: Mapped[str] = mapped_column(Text, nullable=False)
     metadata_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class SignalEvaluation(Base):
+    __tablename__ = "signal_evaluations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    eval_uid: Mapped[str] = mapped_column(String(160), unique=True, nullable=False, index=True)
+    signal_uid: Mapped[str | None] = mapped_column(String(160), nullable=True, index=True)
+    instrument_id: Mapped[int | None] = mapped_column(ForeignKey("instruments.id"), nullable=True, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    strategy_code: Mapped[str] = mapped_column(String(48), nullable=False)
+    direction: Mapped[str] = mapped_column(String(16), default="NONE", nullable=False)
+    ema50_trend: Mapped[str] = mapped_column(String(48), default="UNKNOWN", nullable=False)
+    ema50: Mapped[float | None] = mapped_column(Float, nullable=True)
+    close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pullback: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    engulfing: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    signal_generated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    validation_result: Mapped[str] = mapped_column(String(32), nullable=False)
+    rejection_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    data_provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    exchange_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    data_age_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    bar_ts: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    trade_id: Mapped[int | None] = mapped_column(ForeignKey("trades.id"), nullable=True)
+    timestamp_ist: Mapped[str] = mapped_column(String(48), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
+
+class SignalPipelineEvent(Base):
+    __tablename__ = "signal_pipeline_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_uid: Mapped[str] = mapped_column(String(180), unique=True, nullable=False, index=True)
+    signal_uid: Mapped[str | None] = mapped_column(String(160), nullable=True, index=True)
+    stage: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    mode: Mapped[str] = mapped_column(String(16), default="PAPER_RESEARCH", nullable=False, index=True)
+    instrument_id: Mapped[int | None] = mapped_column(ForeignKey("instruments.id"), nullable=True, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    contract: Mapped[str] = mapped_column(String(96), nullable=False)
+    direction: Mapped[str] = mapped_column(String(16), default="NONE", nullable=False)
+    strategy_code: Mapped[str] = mapped_column(String(48), default="EMA50_ENGULFING", nullable=False)
+    data_provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    exchange_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    data_age_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    trade_id: Mapped[int | None] = mapped_column(ForeignKey("trades.id"), nullable=True)
+    details_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    timestamp_ist: Mapped[str] = mapped_column(String(48), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)

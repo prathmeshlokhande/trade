@@ -190,10 +190,15 @@ def submit_research_entry(
             contract=contract_lbl,
             mode=MODE_NAME,
             strategy_code=strategy_code,
+            direction=option_type.upper(),
             reason=f"{reason_str} [{data_source_label}]",
             dedup_key=dedup_k,
+            signal_uid=f"PRES-SIG-{symbol.upper()}-{strategy_code}-{option_type.upper()}-{signal_bar_ts}" if signal_bar_ts else None,
+            data_provider=data_source_label,
+            exchange_timestamp=exchange_timestamp,
             details={"reasons": rej_reasons, "data_source": data_source_label, **(extra or {})},
             now_utc=now,
+            db=db,
         )
         write_system_log(
             db,
@@ -408,9 +413,10 @@ def submit_research_entry(
         channel="DASHBOARD+TELEGRAM",
     )
     db.commit()
-    record_pipeline_event("SIGNAL_VALIDATED", symbol=inst.symbol, contract=trading_symbol, mode=MODE_NAME, strategy_code=strategy_code, reason=f"Validated [{data_source_label}] net_rr={net_rr_val}", dedup_key=f"PRES-VAL-{order.id}", now_utc=now)
-    record_pipeline_event("PAPER_ENTRY_CREATED", symbol=inst.symbol, contract=trading_symbol, mode=MODE_NAME, strategy_code=strategy_code, reason=f"Order #{order.id} qty={qty} @ {entry_price:.2f}", now_utc=now)
-    record_pipeline_event("OPEN", symbol=inst.symbol, contract=trading_symbol, mode=MODE_NAME, strategy_code=strategy_code, reason=f"Position #{pos.id} SL={technical_stop_loss:.2f} [{method}]", now_utc=now)
+    sig_uid = f"PRES-SIG-{inst.symbol}-{strategy_code}-{option_type.upper()}-{signal_bar_ts}" if signal_bar_ts else None
+    record_pipeline_event("SIGNAL_VALIDATED", symbol=inst.symbol, contract=trading_symbol, mode=MODE_NAME, strategy_code=strategy_code, direction=option_type.upper(), reason=f"Validated [{data_source_label}] net_rr={net_rr_val}", dedup_key=f"PRES-VAL-{order.id}", signal_uid=sig_uid, data_provider=data_source_label, exchange_timestamp=exchange_timestamp, now_utc=now, db=db)
+    record_pipeline_event("PAPER_ENTRY_CREATED", symbol=inst.symbol, contract=trading_symbol, mode=MODE_NAME, strategy_code=strategy_code, direction=option_type.upper(), reason=f"Order #{order.id} qty={qty} @ {entry_price:.2f}", signal_uid=sig_uid, data_provider=data_source_label, exchange_timestamp=exchange_timestamp, now_utc=now, db=db)
+    record_pipeline_event("OPEN", symbol=inst.symbol, contract=trading_symbol, mode=MODE_NAME, strategy_code=strategy_code, direction=option_type.upper(), reason=f"Position #{pos.id} SL={technical_stop_loss:.2f} [{method}]", signal_uid=sig_uid, data_provider=data_source_label, exchange_timestamp=exchange_timestamp, now_utc=now, db=db)
     try:
         send_telegram_message(buy_alert_text)
     except Exception:
@@ -563,8 +569,9 @@ def tick_research_position(
             channel="DASHBOARD+TELEGRAM",
         )
         db.commit()
-        record_pipeline_event("EXIT_TRIGGERED", symbol=(inst.symbol if inst else pos.trading_symbol.split(" ")[0]), contract=pos.trading_symbol, mode=MODE_NAME, strategy_code=eff_strategy, reason=f"{res['exit_reason']} @ {exit_price:.2f}", now_utc=now)
-        record_pipeline_event("CLOSED", symbol=(inst.symbol if inst else pos.trading_symbol.split(" ")[0]), contract=pos.trading_symbol, mode=MODE_NAME, strategy_code=eff_strategy, reason=f"Net ₹{net:+.2f} (gross ₹{gross:+.2f}, chg ₹{chg['total_all_in_cost']:.2f}) bal ₹{new_bal:.2f}", now_utc=now)
+        close_sym = inst.symbol if inst else pos.trading_symbol.split(" ")[0]
+        record_pipeline_event("EXIT_TRIGGERED", symbol=close_sym, contract=pos.trading_symbol, mode=MODE_NAME, strategy_code=eff_strategy, direction=pos.option_type, reason=f"{res['exit_reason']} @ {exit_price:.2f}", data_provider=eff_ver, trade_id=trade.id, now_utc=now, db=db)
+        record_pipeline_event("CLOSED", symbol=close_sym, contract=pos.trading_symbol, mode=MODE_NAME, strategy_code=eff_strategy, direction=pos.option_type, reason=f"Net ₹{net:+.2f} (gross ₹{gross:+.2f}, chg ₹{chg['total_all_in_cost']:.2f}) bal ₹{new_bal:.2f}", data_provider=eff_ver, trade_id=trade.id, now_utc=now, db=db)
         try:
             send_telegram_message(sell_alert_text)
         except Exception:

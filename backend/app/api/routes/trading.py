@@ -32,7 +32,7 @@ def live_activity(
 ):
     """Complete live market, strategy evaluations, signal pipeline stages & rejection visibility."""
     snap = build_live_paper_snapshot(db, mode)
-    act = get_activity_snapshot()
+    act = get_activity_snapshot(db=db)
     mkt = get_verified_market_status()
     return {
         "mode": mode,
