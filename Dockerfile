@@ -17,8 +17,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SERVE_SPA=true \
     LIVE_TRADING_ENABLED=false \
     DEFAULT_TRADING_MODE=PAPER \
-    INITIAL_CAPITAL_INR=15000 \
-    DATABASE_URL=sqlite:///./data/ai_algo_trading.db
+    INITIAL_CAPITAL_INR=15000
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

@@ -41,8 +41,20 @@ def _normalize_database_url(url: str) -> str:
     return norm
 
 
-def create_db_engine(database_url: str | None = None):
-    url = _normalize_database_url(database_url or get_settings().database_url)
+def create_db_engine(database_url: str | None = None, *, require_postgres: bool | None = None):
+    settings = get_settings()
+    eff_require_pg = settings.require_postgres if require_postgres is None else require_postgres
+    raw_url = settings.database_url if database_url is None else database_url
+    url = _normalize_database_url(raw_url or "")
+
+    if not url:
+        raise RuntimeError("DATABASE_URL is empty or missing; refusing silent SQLite fallback.")
+    if eff_require_pg and not url.startswith("postgresql+psycopg://"):
+        raise RuntimeError(
+            "REQUIRE_POSTGRES=true requires a valid PostgreSQL DATABASE_URL "
+            "(postgres://, postgresql://, or postgresql+psycopg://); refusing silent SQLite fallback."
+        )
+
     _ensure_sqlite_dir(url)
 
     is_sqlite = url.startswith("sqlite")

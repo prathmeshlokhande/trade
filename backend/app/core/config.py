@@ -31,6 +31,8 @@ class Settings(BaseSettings):
 
     # Database: SQLite locally; switch to postgresql+psycopg:// for PostgreSQL.
     database_url: str = "sqlite:///./data/ai_algo_trading.db"
+    # When true, fail loudly if DATABASE_URL is missing or points to SQLite (prevents silent fallback).
+    require_postgres: bool = False
 
     # Default risk budget (INR)
     initial_capital_inr: float = Field(default=25000.0, gt=0)

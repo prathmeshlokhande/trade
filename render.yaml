@@ -30,8 +30,9 @@ services:
         value: "2.0"
       - key: MAX_SIMULTANEOUS_POSITIONS
         value: "1"
+      # Managed privately in Render Dashboard (never commit credentials or overwrite with SQLite on Blueprint sync).
       - key: DATABASE_URL
-        value: sqlite:///./data/ai_algo_trading.db
+        sync: false
       - key: UPSTOX_SANDBOX_BASE_URL
         value: https://sandbox.upstox.com
       # Optional: add UPSTOX_SANDBOX_ACCESS_TOKEN in Render Secrets (never commit!)
