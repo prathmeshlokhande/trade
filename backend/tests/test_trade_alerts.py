@@ -61,3 +61,32 @@ def test_buy_and_sell_alerts_fire_on_entry_and_exit(client, db_session, monkeypa
     test_res = client.post("/api/v1/integrations/notifications/test")
     assert test_res.status_code == 200
     assert test_res.json()["dashboard_recorded"] is True
+
+
+def test_send_telegram_message_multiple_chat_ids_dedup_and_partial_failure():
+    from types import SimpleNamespace
+    from backend.app.engines.telegram_notifier import parse_telegram_chat_ids, send_telegram_message
+
+    assert parse_telegram_chat_ids("111, 222;111\n333,") == ["111", "222", "333"]
+
+    delivered_to: list[str] = []
+
+    class FakeClient:
+        def post(self, _url, json):
+            delivered_to.append(json["chat_id"])
+            if json["chat_id"] == "111":
+                return SimpleNamespace(status_code=403)  # user hasn't tapped /start
+            return SimpleNamespace(status_code=200)
+
+    res = send_telegram_message(
+        "Test multi-recipient alert",
+        bot_token="dummy-token",
+        chat_id="111, 222, 111",
+        enabled=True,
+        http_client=FakeClient(),
+    )
+    assert delivered_to == ["111", "222"]
+    assert res["sent"] is True
+    assert res["recipients_total"] == 2
+    assert res["recipients_sent"] == 1
+    assert res["recipients_failed"] == 1

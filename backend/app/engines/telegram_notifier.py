@@ -32,6 +32,20 @@ def format_trade_alert(
     return "\n".join(lines)
 
 
+def parse_telegram_chat_ids(raw: str | None) -> list[str]:
+    """Parse one or more Telegram chat IDs (comma/semicolon/whitespace separated), preserving order & deduplicating."""
+    if not raw:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in raw.replace(";", ",").replace("\n", ",").split(","):
+        cid = part.strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return out
+
+
 def send_telegram_message(
     text: str,
     *,
@@ -44,18 +58,41 @@ def send_telegram_message(
     settings = get_settings()
     is_enabled = settings.telegram_enabled if enabled is None else enabled
     token = settings.telegram_bot_token if bot_token is None else bot_token
-    cid = settings.telegram_chat_id if chat_id is None else chat_id
+    chat_ids = parse_telegram_chat_ids(settings.telegram_chat_id if chat_id is None else chat_id)
 
-    if not is_enabled or not token or not cid:
+    if not is_enabled or not token or not chat_ids:
         return {"sent": False, "status": "DRY_RUN_OR_NOT_CONFIGURED", "message_preview": text}
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {"chat_id": cid, "text": text}
+    client = http_client or httpx.Client(timeout=timeout_seconds)
+    results: list[dict[str, Any]] = []
     try:
-        client = http_client or httpx.Client(timeout=timeout_seconds)
-        resp = client.post(url, json=payload)
+        for cid in chat_ids:
+            try:
+                resp = client.post(url, json={"chat_id": cid, "text": text})
+                ok = resp.status_code == 200
+                results.append({"sent": ok, "status_code": resp.status_code})
+            except Exception as exc:
+                results.append({"sent": False, "status": "DELIVERY_FAILED", "error": f"{type(exc).__name__}: {exc}"})
+    finally:
         if http_client is None:
             client.close()
-        return {"sent": resp.status_code == 200, "status_code": resp.status_code}
-    except Exception as exc:
-        return {"sent": False, "status": "DELIVERY_FAILED", "error": f"{type(exc).__name__}: {exc}"}
+
+    sent_count = sum(1 for r in results if r["sent"])
+    failed_count = len(results) - sent_count
+    first = results[0]
+    summary: dict[str, Any] = {
+        "sent": sent_count > 0,
+        "recipients_total": len(results),
+        "recipients_sent": sent_count,
+        "recipients_failed": failed_count,
+    }
+    if "status_code" in first:
+        summary["status_code"] = first["status_code"]
+    elif "status" in first:
+        summary["status"] = first["status"]
+        if "error" in first:
+            summary["error"] = first["error"]
+    if len(results) > 1:
+        summary["results"] = results
+    return summary
